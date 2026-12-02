@@ -1,0 +1,11 @@
+# CMake build output
+build*/
+cmake-build-*/
+
+# clangd / editor caches
+.cache/
+.vscode/
+.idea/
+
+# Generated benchmark output
+bench-*.tsv
