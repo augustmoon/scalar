@@ -268,7 +268,9 @@ The project prioritizes correctness, reproducibility, and understanding the unde
 
 ## Licensing
 
-No final license has been selected yet. Until one is explicitly added, all rights are reserved by default.
+scalar is licensed under the [MIT License](LICENSE).
+
+The MIT License permits use, modification, distribution, and commercial use, provided that the copyright and license notice are included with copies or substantial portions of the software.
 
 ---
 
