@@ -45,9 +45,20 @@ It uses:
 - Signed-magnitude arithmetic.
 - Schoolbook multiplication for smaller operands.
 - Recursive Karatsuba multiplication for larger operands.
+- Recursive Toom-3 multiplication for large, balanced operands.
+- NTT multiplication with two-prime CRT reconstruction at larger sizes.
 - Compile-time configurable multiplication thresholds.
 
-The current default Karatsuba cutoff is **96 limbs**.
+The current defaults use schoolbook through 96 limbs, Karatsuba through 1024
+limbs, then Toom-3 for balanced products. NTT/CRT is implemented and covered
+by differential tests, but remains disabled in the default build
+(`SCALAR_NTT_THRESHOLD=0`): local runs on this CPU found it slower than Toom-3
+at 8,192 and 16,384 limbs. Set `SCALAR_NTT_THRESHOLD` to experiment with the
+NTT path. Toom's five products run on up to four workers in the
+8,192–16,383-limb size window; this measured about 2.2× faster at 8,192 limbs
+than sequential Toom on the current machine. Set
+`SCALAR_PARALLEL_MULTIPLY_THRESHOLD=0` to disable it. Crossover values are
+machine-dependent and should be measured before changing the defaults.
 
 The implementation is designed to be developed and optimized independently of the eventual π computation layer.
 
@@ -65,9 +76,37 @@ The straightforward base-case algorithm, used when operands are below the Karats
 
 A recursive multiplication algorithm that reduces the number of submultiplications from four to three.
 
-The implementation selects between them according to operand size.
+**Toom-3 multiplication**
 
-The cutoff is configurable at compile time through `BIGINT_KARATSUBA_THRESHOLD`, allowing different configurations to be benchmarked without changing the arithmetic implementation.
+Splits operands into three parts, evaluates at five points, and interpolates
+with signed arbitrary-precision intermediates. It is used for large balanced
+operands.
+
+The cutoffs are configurable through `SCALAR_KARATSUBA_THRESHOLD`,
+`SCALAR_TOOM_THRESHOLD`, and `SCALAR_NTT_THRESHOLD`, allowing benchmarked
+configurations without changing the arithmetic implementation.
+
+The arithmetic layer also includes Knuth division, integer square root, GCD,
+extended GCD, modular exponentiation, and decimal fixed-point operations.
+
+## Computing π
+
+The CLI computes π with Chudnovsky binary splitting and the custom `BigInt`
+implementation:
+
+```bash
+./build/scalar pi --digits 1000 --progress --output pi.txt
+./build/scalar pi --digits 10000 --parallel --progress
+./build/scalar pi --algorithm agm --digits 1000
+./build/scalar pi --digits 10 --round
+./build/scalar verify-pi pi-reference.txt --digits 1000
+```
+
+`--digits` counts digits after the decimal point. Results are truncated by
+default; `--round` rounds to nearest with ties away from zero. `verify-pi`
+compares the requested prefix against a local
+reference file. Chudnovsky uses binary splitting by default; Gauss–Legendre
+AGM is available as an independent cross-check.
 
 Performance experiments currently examine:
 
@@ -148,7 +187,7 @@ There are no external arbitrary-precision arithmetic dependencies.
 ### Compile
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/augustmoon/scalar.git --depth=1
 cd scalar
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -173,6 +212,9 @@ python3 tests/verify_karatsuba.py
 ./build/karatsuba-bench
 ```
 
+To measure the experimental NTT path, configure a separate build with
+`-DSCALAR_NTT_THRESHOLD=8192` and run its `multiply-bench` target.
+
 Release builds use aggressive compiler optimization and native architecture tuning where configured.
 
 ## Development roadmap
@@ -184,10 +226,14 @@ scalar is an ongoing experiment. Its development is organized around expanding t
 - [x] Arbitrary-precision signed integers.
 - [x] Schoolbook multiplication.
 - [x] Recursive Karatsuba multiplication.
+- [x] Toom-3 multiplication.
 - [x] Configurable multiplication threshold.
 - [x] Randomized and edge-case multiplication testing.
-- [ ] Division.
-- [ ] Integer square root.
+- [x] Division.
+- [x] Integer square root.
+- [x] GCD, extended GCD, and modular exponentiation.
+- [x] NTT multiplication and CRT reconstruction.
+- [ ] FFT multiplication.
 - [ ] Further multiplication optimization.
 
 **Memory and performance**
@@ -195,19 +241,22 @@ scalar is an ongoing experiment. Its development is organized around expanding t
 - [x] Multiplication benchmarks.
 - [x] Threshold benchmarking.
 - [x] Allocation profiling.
-- [ ] Reusable scratch-memory workspace.
+- [x] Reusable scratch-memory workspace for recursive multiplication.
 - [ ] Reduced temporary allocation overhead.
-- [ ] Larger-scale performance profiling.
-- [ ] Parallel multiplication experiments.
+- [x] Larger-scale performance profiling through 16,384 limbs.
+- [x] Four-worker Toom multiplication in a benchmarked size window.
 
 **π computation**
 
-- [ ] Fixed-point arithmetic infrastructure.
-- [ ] Chudnovsky algorithm.
-- [ ] Binary splitting.
-- [ ] Parallel series evaluation.
-- [ ] Independent result verification.
-- [ ] Large-scale digit generation.
+- [x] Decimal fixed-point arithmetic infrastructure with truncation and rounding.
+- [x] Chudnovsky algorithm.
+- [x] Binary splitting.
+- [x] Gauss–Legendre AGM comparison algorithm.
+- [x] Optional four-worker parallel binary splitting.
+- [x] CLI precision selection, progress, output files, and reference-prefix verification.
+- [x] Known-digit and exact reference-prefix verification.
+- [x] 100,000-digit generation smoke run; sequential and parallel output matched.
+- [ ] Million-digit reference run and larger-scale generation profiling.
 
 ## Design philosophy
 

@@ -1,41 +1,917 @@
-
 #include "bigint.hpp"
+#include "ntt.hpp"
+#include "parallel_control.hpp"
 
 #include <algorithm>
-#include <iomanip>
-#include <sstream>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
+#include <future>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
 constexpr std::uint64_t LIMB_MASK = 0xFFFFFFFFULL;
+constexpr std::uint64_t LIMB_BASE = 1ULL << 32;
+constexpr std::uint32_t DECIMAL_BASE = 1'000'000'000U;
+constexpr std::size_t DECIMAL_CHUNK_DIGITS = 9;
+
 #ifndef BIGINT_KARATSUBA_THRESHOLD
 #define BIGINT_KARATSUBA_THRESHOLD 96
 #endif
 
+#ifndef BIGINT_UNBALANCED_FACTOR
+#define BIGINT_UNBALANCED_FACTOR 2
+#endif
+
+#ifndef BIGINT_TOOM_THRESHOLD
+#define BIGINT_TOOM_THRESHOLD 1024
+#endif
+
+#ifndef BIGINT_NTT_THRESHOLD
+#define BIGINT_NTT_THRESHOLD 0
+#endif
+
+#ifndef BIGINT_PARALLEL_MULTIPLY_THRESHOLD
+#define BIGINT_PARALLEL_MULTIPLY_THRESHOLD 8192
+#endif
+
 constexpr std::size_t KARATSUBA_THRESHOLD =
-    BIGINT_KARATSUBA_THRESHOLD;
+    static_cast<std::size_t>(BIGINT_KARATSUBA_THRESHOLD);
+
+constexpr std::size_t UNBALANCED_FACTOR =
+    static_cast<std::size_t>(BIGINT_UNBALANCED_FACTOR);
+
+constexpr std::size_t TOOM_THRESHOLD =
+    static_cast<std::size_t>(BIGINT_TOOM_THRESHOLD);
+
+constexpr std::size_t NTT_THRESHOLD =
+    static_cast<std::size_t>(BIGINT_NTT_THRESHOLD);
+
+constexpr std::size_t PARALLEL_MULTIPLY_THRESHOLD =
+    static_cast<std::size_t>(BIGINT_PARALLEL_MULTIPLY_THRESHOLD);
+
+#ifdef BIGINT_ENABLE_MUL_STATS
+BigIntMulStats g_mul_stats;
+
+void note_call(std::size_t depth, bool top_level) {
+    if (top_level) {
+        ++g_mul_stats.top_level_calls;
+    } else {
+        ++g_mul_stats.recursive_calls;
+    }
+    if (depth > g_mul_stats.max_depth)
+        g_mul_stats.max_depth = depth;
+}
+
+#define SCALAR_MUL_CALL(depth, top) note_call((depth), (top))
+#define SCALAR_MUL_SCHOOLBOOK() (++g_mul_stats.schoolbook_calls)
+#define SCALAR_MUL_KARATSUBA() (++g_mul_stats.karatsuba_calls)
+#define SCALAR_MUL_CHUNKED() (++g_mul_stats.chunked_calls)
+#define SCALAR_MUL_TOOM() (++g_mul_stats.toom_calls)
+#define SCALAR_MUL_NTT() (++g_mul_stats.ntt_calls)
+#else
+#define SCALAR_MUL_CALL(depth, top) ((void)0)
+#define SCALAR_MUL_SCHOOLBOOK() ((void)0)
+#define SCALAR_MUL_KARATSUBA() ((void)0)
+#define SCALAR_MUL_CHUNKED() ((void)0)
+#define SCALAR_MUL_TOOM() ((void)0)
+#define SCALAR_MUL_NTT() ((void)0)
+#endif
 
 std::uint64_t magnitude_of(std::int64_t value) {
     if (value >= 0)
         return static_cast<std::uint64_t>(value);
 
+    // Avoid signed overflow for INT64_MIN.
     return static_cast<std::uint64_t>(-(value + 1)) + 1;
+}
+
+#ifndef BIGINT_FORCE_SCHOOLBOOK
+std::size_t trim_length(const BigInt::Limb* limbs, std::size_t count) {
+    while (count > 0 && limbs[count - 1] == 0)
+        --count;
+    return count;
+}
+#endif
+
+int compare_magnitude_vectors(
+    const std::vector<BigInt::Limb>& a,
+    const std::vector<BigInt::Limb>& b
+) noexcept {
+    if (a.size() != b.size())
+        return a.size() < b.size() ? -1 : 1;
+
+    for (std::size_t i = a.size(); i-- > 0;) {
+        if (a[i] != b[i])
+            return a[i] < b[i] ? -1 : 1;
+    }
+
+    return 0;
+}
+
+std::vector<BigInt::Limb> add_magnitude_vectors(
+    const std::vector<BigInt::Limb>& a,
+    const std::vector<BigInt::Limb>& b
+) {
+    const std::size_t count = std::max(a.size(), b.size());
+    std::vector<BigInt::Limb> result(count);
+
+    std::uint64_t carry = 0;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint64_t av = i < a.size() ? a[i] : 0;
+        const std::uint64_t bv = i < b.size() ? b[i] : 0;
+        const std::uint64_t sum = av + bv + carry;
+
+        result[i] = static_cast<BigInt::Limb>(sum);
+        carry = sum >> 32;
+    }
+
+    if (carry != 0)
+        result.push_back(static_cast<BigInt::Limb>(carry));
+
+    return result;
+}
+
+// Requires: larger >= smaller as magnitudes.
+std::vector<BigInt::Limb> subtract_magnitude_vectors(
+    const std::vector<BigInt::Limb>& larger,
+    const std::vector<BigInt::Limb>& smaller
+) {
+    std::vector<BigInt::Limb> result(larger.size());
+    std::uint64_t borrow = 0;
+
+    for (std::size_t i = 0; i < larger.size(); ++i) {
+        const std::uint64_t av = larger[i];
+        const std::uint64_t bv =
+            (i < smaller.size() ? smaller[i] : 0) + borrow;
+
+        result[i] = static_cast<BigInt::Limb>(av - bv);
+        borrow = av < bv ? 1 : 0;
+    }
+
+    while (!result.empty() && result.back() == 0)
+        result.pop_back();
+
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Scratch arena
+// ---------------------------------------------------------------------------
+//
+// Karatsuba and chunked multiplication allocate many short-lived limb
+// buffers.  A single top-level multiplication owns a block arena; recursive
+// calls allocate and rewind with mark/rewind semantics.  Blocks are never
+// moved once allocated, so raw limb pointers remain valid for the lifetime of
+// the enclosing operation.  There is no global mutable state.
+
+class ScratchArena {
+public:
+    struct Mark {
+        std::size_t block;
+        std::size_t offset;
+    };
+
+    explicit ScratchArena(std::size_t block_limbs) noexcept
+        : block_limbs_(std::max<std::size_t>(block_limbs, 64)) {}
+
+    Mark mark() const noexcept {
+        return Mark{block_index_, offset_};
+    }
+
+    void rewind(Mark mark) noexcept {
+        block_index_ = mark.block;
+        offset_ = mark.offset;
+    }
+
+    BigInt::Limb* allocate(std::size_t count) {
+        if (count == 0)
+            return nullptr;
+
+        if (block_index_ < blocks_.size()
+            && offset_ + count <= capacities_[block_index_]) {
+            BigInt::Limb* result =
+                blocks_[block_index_].get() + offset_;
+            offset_ += count;
+            return result;
+        }
+
+        if (block_index_ < blocks_.size()) {
+            ++block_index_;
+            offset_ = 0;
+        }
+
+        if (block_index_ == blocks_.size()) {
+            blocks_.push_back(nullptr);
+            capacities_.push_back(0);
+        }
+
+        if (capacities_[block_index_] < count) {
+            capacities_[block_index_] =
+                std::max(block_limbs_, count);
+            blocks_[block_index_] =
+                std::make_unique<BigInt::Limb[]>(capacities_[block_index_]);
+        }
+
+        BigInt::Limb* result = blocks_[block_index_].get();
+        offset_ = count;
+        return result;
+    }
+
+private:
+    std::size_t block_limbs_;
+    std::vector<std::unique_ptr<BigInt::Limb[]>> blocks_;
+    std::vector<std::size_t> capacities_;
+    std::size_t block_index_ = 0;
+    std::size_t offset_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Multiplication
+// ---------------------------------------------------------------------------
+
+#ifndef BIGINT_FORCE_SCHOOLBOOK
+// Adds `value[0..value_count)` into `out[offset..)` in place.
+void add_at(
+    BigInt::Limb* out,
+    std::size_t out_count,
+    const BigInt::Limb* value,
+    std::size_t value_count,
+    std::size_t offset
+) {
+    if (value_count == 0)
+        return;
+
+    std::uint64_t carry = 0;
+    std::size_t i = 0;
+
+    for (; i < value_count; ++i) {
+        const std::uint64_t sum =
+            static_cast<std::uint64_t>(out[offset + i])
+            + value[i]
+            + carry;
+
+        out[offset + i] = static_cast<BigInt::Limb>(sum);
+        carry = sum >> 32;
+    }
+
+    while (carry != 0 && offset + i < out_count) {
+        const std::uint64_t sum =
+            static_cast<std::uint64_t>(out[offset + i]) + carry;
+        out[offset + i] = static_cast<BigInt::Limb>(sum);
+        carry = sum >> 32;
+        ++i;
+    }
+}
+
+// Adds two magnitudes into `out`, which must hold max(na, nb) + 1 limbs.
+// Returns the trimmed length of the sum.
+std::size_t add_raw(
+    const BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb,
+    BigInt::Limb* out
+) {
+    const std::size_t count = std::max(na, nb);
+    std::uint64_t carry = 0;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint64_t av = i < na ? a[i] : 0;
+        const std::uint64_t bv = i < nb ? b[i] : 0;
+        const std::uint64_t sum = av + bv + carry;
+
+        out[i] = static_cast<BigInt::Limb>(sum);
+        carry = sum >> 32;
+    }
+
+    std::size_t result_count = count;
+
+    if (carry != 0) {
+        out[result_count++] = static_cast<BigInt::Limb>(carry);
+    }
+
+    return trim_length(out, result_count);
+}
+
+// Subtracts b from a in place.  Requires a >= b.
+// Returns the trimmed length of the result.
+std::size_t subtract_raw(
+    BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb
+) {
+    if (na < nb)
+        throw std::logic_error("BigInt internal magnitude subtraction underflow");
+
+    std::uint64_t borrow = 0;
+
+    for (std::size_t i = 0; i < na; ++i) {
+        const std::uint64_t av = a[i];
+        const std::uint64_t bv =
+            (i < nb ? static_cast<std::uint64_t>(b[i]) : 0) + borrow;
+
+        a[i] = static_cast<BigInt::Limb>(av - bv);
+        borrow = av < bv ? 1 : 0;
+    }
+
+    if (borrow != 0)
+        throw std::logic_error("BigInt internal magnitude subtraction underflow");
+
+    return trim_length(a, na);
+}
+#endif
+
+// Schoolbook multiplication.
+//
+// The final total intermediate is
+//   (B-1)*(B-1) + (B-1) + (B-1) = B^2 - 1 < 2^64,
+// so every accumulation fits in uint64_t without overflow.
+void schoolbook_multiply(
+    const BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb,
+    BigInt::Limb* out
+) {
+    // Shorter outer operand: fewer row setups, same arithmetic work.
+    if (na > nb) {
+        std::swap(a, b);
+        std::swap(na, nb);
+    }
+
+    for (std::size_t i = 0; i < na; ++i) {
+        const std::uint64_t ai = a[i];
+        std::uint64_t carry = 0;
+
+        for (std::size_t j = 0; j < nb; ++j) {
+            const std::uint64_t current =
+                ai * b[j]
+                + out[i + j]
+                + carry;
+
+            out[i + j] = static_cast<BigInt::Limb>(current);
+            carry = current >> 32;
+        }
+
+        // This limb has not been written by any previous row.
+        out[i + nb] = static_cast<BigInt::Limb>(carry);
+    }
+}
+
+void multiply_recursive(
+    ScratchArena& workspace,
+    const BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb,
+    BigInt::Limb* out,
+    std::size_t depth,
+    bool top_level
+);
+
+// For severely unbalanced operands, split the longer operand into pieces the
+// size of the shorter one and accumulate shifted products.  This avoids
+// Karatsuba recursion where one high half is empty.
+#ifndef BIGINT_FORCE_SCHOOLBOOK
+void multiply_chunked(
+    ScratchArena& workspace,
+    const BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb,
+    BigInt::Limb* out,
+    std::size_t depth
+) {
+    SCALAR_MUL_CHUNKED();
+
+    const std::size_t chunk = nb;
+
+    for (std::size_t offset = 0; offset < na; offset += chunk) {
+        const std::size_t count = std::min(chunk, na - offset);
+        const std::size_t product_count = count + nb;
+
+        const ScratchArena::Mark mark = workspace.mark();
+        BigInt::Limb* product = workspace.allocate(product_count);
+
+        multiply_recursive(
+            workspace,
+            a + offset,
+            count,
+            b,
+            nb,
+            product,
+            depth + 1,
+            false
+        );
+
+        const std::size_t trimmed = trim_length(product, product_count);
+        add_at(out, na + nb, product, trimmed, offset);
+
+        workspace.rewind(mark);
+    }
+}
+
+void karatsuba_multiply(
+    ScratchArena& workspace,
+    const BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb,
+    BigInt::Limb* out,
+    std::size_t depth
+) {
+    SCALAR_MUL_KARATSUBA();
+
+    const std::size_t split = na / 2;
+
+    const BigInt::Limb* a0 = a;
+    const std::size_t a0_count = trim_length(a, split);
+    const BigInt::Limb* a1 = a + split;
+    const std::size_t a1_count = na - split;
+
+    const BigInt::Limb* b0 = b;
+    const std::size_t b0_count = trim_length(b, split);
+    const BigInt::Limb* b1 = b + split;
+    const std::size_t b1_count = nb - split;
+
+    const std::size_t z0_count = a0_count + b0_count;
+    const std::size_t z2_count = a1_count + b1_count;
+
+    const ScratchArena::Mark mark = workspace.mark();
+
+    BigInt::Limb* z0 = workspace.allocate(z0_count);
+    BigInt::Limb* z2 = workspace.allocate(z2_count);
+
+    if (z0_count != 0) {
+        multiply_recursive(
+            workspace, a0, a0_count, b0, b0_count, z0, depth + 1, false
+        );
+    }
+
+    if (z2_count != 0) {
+        multiply_recursive(
+            workspace, a1, a1_count, b1, b1_count, z2, depth + 1, false
+        );
+    }
+
+    const std::size_t sum_a_capacity = std::max(a0_count, a1_count) + 1;
+    const std::size_t sum_b_capacity = std::max(b0_count, b1_count) + 1;
+
+    BigInt::Limb* sum_a = workspace.allocate(sum_a_capacity);
+    BigInt::Limb* sum_b = workspace.allocate(sum_b_capacity);
+
+    const std::size_t sum_a_count =
+        add_raw(a0, a0_count, a1, a1_count, sum_a);
+    const std::size_t sum_b_count =
+        add_raw(b0, b0_count, b1, b1_count, sum_b);
+
+    const std::size_t z1_capacity = sum_a_count + sum_b_count;
+    BigInt::Limb* z1 = workspace.allocate(z1_capacity);
+
+    multiply_recursive(
+        workspace,
+        sum_a,
+        sum_a_count,
+        sum_b,
+        sum_b_count,
+        z1,
+        depth + 1,
+        false
+    );
+
+    std::size_t z1_count = trim_length(z1, z1_capacity);
+    z1_count = subtract_raw(z1, z1_count, z0, trim_length(z0, z0_count));
+    z1_count = subtract_raw(z1, z1_count, z2, trim_length(z2, z2_count));
+
+    add_at(out, na + nb, z0, trim_length(z0, z0_count), 0);
+    add_at(out, na + nb, z1, z1_count, split);
+    add_at(out, na + nb, z2, trim_length(z2, z2_count), split * 2);
+
+    workspace.rewind(mark);
+}
+#endif
+
+// Toom-3 evaluates the two three-part polynomials at 0, 1, -1, 2 and
+// infinity. Signed BigInt intermediates keep interpolation valid when the
+// evaluation at -1 or intermediate coefficients are negative.
+
+#ifndef BIGINT_FORCE_SCHOOLBOOK
+
+// Toom-3 multiplication
+void toom3_multiply(
+    ScratchArena& workspace [[maybe_unused]],
+    const BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb,
+    BigInt::Limb* out,
+    std::size_t depth [[maybe_unused]]
+) {
+    SCALAR_MUL_CALL(depth, false);
+    SCALAR_MUL_TOOM();
+
+    // Evaluate in signed arbitrary precision: the values at -1 and the
+    // intermediate interpolation coefficients can be negative even though
+    // the final product is non-negative.
+    const std::size_t m = (std::max(na, nb) + 2) / 3;
+    auto part = [m](const BigInt::Limb* limbs, std::size_t count, std::size_t i) {
+        const std::size_t offset = i * m;
+        if (offset >= count) return BigInt(0);
+        const std::size_t length = std::min(m, count - offset);
+        return BigInt::from_limbs(std::vector<BigInt::Limb>(limbs + offset,
+                                                              limbs + offset + length));
+    };
+    const BigInt a0=part(a,na,0), a1=part(a,na,1), a2=part(a,na,2);
+    const BigInt b0=part(b,nb,0), b1=part(b,nb,1), b2=part(b,nb,2);
+
+    const BigInt eval1_a=a0+a1+a2, eval1_b=b0+b1+b2;
+    const BigInt evalm1_a=a0-a1+a2, evalm1_b=b0-b1+b2;
+    const BigInt eval2_a=a0+(a1<<1)+(a2<<2);
+    const BigInt eval2_b=b0+(b1<<1)+(b2<<2);
+    BigInt p0, p1, p4, pm1, p2;
+
+#if !defined(BIGINT_ENABLE_MUL_STATS)
+    // Limit each top-level Toom node to at most four CPU workers. A size
+    // window keeps its child products below the parallel threshold so they
+    // do not fan out into nested worker pools.
+    if (scalar_detail::parallel_multiply_allowed &&
+        PARALLEL_MULTIPLY_THRESHOLD != 0 &&
+        nb >= PARALLEL_MULTIPLY_THRESHOLD &&
+        nb - PARALLEL_MULTIPLY_THRESHOLD < PARALLEL_MULTIPLY_THRESHOLD) {
+        auto f0=std::async(std::launch::async,[&]{return a0*b0;});
+        auto f1=std::async(std::launch::async,[&]{return eval1_a*eval1_b;});
+        auto f4=std::async(std::launch::async,[&]{return a2*b2;});
+        pm1=evalm1_a*evalm1_b;
+        p2=eval2_a*eval2_b;
+        p0=f0.get(); p1=f1.get(); p4=f4.get();
+    } else
+#endif
+    {
+        p0=a0*b0;
+        p1=eval1_a*eval1_b;
+        p4=a2*b2;
+        pm1=evalm1_a*evalm1_b;
+        p2=eval2_a*eval2_b;
+    }
+
+    const BigInt c0 = p0;
+    const BigInt c4 = p4;
+    const BigInt e = (p1 - pm1) / BigInt(2);
+    const BigInt f = (p1 + pm1) / BigInt(2) - c0 - c4;
+    const BigInt c3 = (p2 - c0 - (e << 1) - (f << 2) - (c4 << 4)) /
+                      BigInt(6);
+    const BigInt c1 = e - c3;
+    const BigInt c2 = f;
+
+    BigInt result = c0 + (c1 << (32 * m)) +
+                    (c2 << (64 * m)) + (c3 << (96 * m)) +
+                    (c4 << (128 * m));
+    if (result.is_negative())
+        throw std::logic_error("Toom-3 produced a negative product");
+    std::fill(out, out + na + nb, BigInt::Limb{0});
+    const auto& limbs = result.magnitude_limbs();
+    std::copy_n(limbs.begin(), std::min(limbs.size(), na + nb), out);
+}
+#endif
+
+void multiply_recursive(
+    ScratchArena& workspace [[maybe_unused]],
+    const BigInt::Limb* a,
+    std::size_t na,
+    const BigInt::Limb* b,
+    std::size_t nb,
+    BigInt::Limb* out,
+    std::size_t depth [[maybe_unused]],
+    bool top_level [[maybe_unused]]
+) {
+    SCALAR_MUL_CALL(depth, top_level);
+
+    if (na < nb) {
+        std::swap(a, b);
+        std::swap(na, nb);
+    }
+
+    std::fill(out, out + na + nb, BigInt::Limb{0});
+
+    if (nb == 0)
+        return;
+
+#ifdef BIGINT_FORCE_SCHOOLBOOK
+    SCALAR_MUL_SCHOOLBOOK();
+    schoolbook_multiply(a, na, b, nb, out);
+    return;
+#else
+    if (nb <= KARATSUBA_THRESHOLD) {
+        SCALAR_MUL_SCHOOLBOOK();
+        schoolbook_multiply(a, na, b, nb, out);
+        return;
+    }
+
+    if (na >= nb * UNBALANCED_FACTOR) {
+        multiply_chunked(workspace, a, na, b, nb, out, depth);
+        return;
+    }
+
+    if (NTT_THRESHOLD != 0 && nb >= NTT_THRESHOLD) {
+        SCALAR_MUL_NTT();
+        const auto product = scalar_detail::multiply_ntt(
+            std::vector<BigInt::Limb>(a, a + na),
+            std::vector<BigInt::Limb>(b, b + nb)
+        );
+        std::copy(product.begin(), product.end(), out);
+        return;
+    }
+
+    if (nb <= TOOM_THRESHOLD) {
+        karatsuba_multiply(workspace, a, na, b, nb, out, depth);
+        return;
+    }
+
+    toom3_multiply(workspace, a, na, b, nb, out, depth);
+#endif
+}
+
+std::vector<BigInt::Limb> multiply_magnitude(
+    const std::vector<BigInt::Limb>& a,
+    const std::vector<BigInt::Limb>& b
+) {
+    if (a.empty() || b.empty())
+        return {};
+
+#ifdef BIGINT_ENABLE_MUL_STATS
+    SCALAR_MUL_CALL(0, true);
+#endif
+
+    if (std::min(a.size(), b.size()) <= KARATSUBA_THRESHOLD) {
+        SCALAR_MUL_SCHOOLBOOK();
+        std::vector<BigInt::Limb> result(a.size() + b.size());
+        schoolbook_multiply(
+            a.data(), a.size(), b.data(), b.size(), result.data()
+        );
+        while (!result.empty() && result.back() == 0)
+            result.pop_back();
+        return result;
+    }
+
+    std::vector<BigInt::Limb> result(a.size() + b.size());
+
+    // Bound the arena block size so small Karatsuba products do not allocate
+    // a disproportionately large block, while large products still reuse
+    // memory across the recursion.
+    const std::size_t block_limbs =
+        std::clamp<std::size_t>((a.size() + b.size()) * 2, 512, 65536);
+
+    ScratchArena workspace(block_limbs);
+
+    multiply_recursive(
+        workspace,
+        a.data(),
+        a.size(),
+        b.data(),
+        b.size(),
+        result.data(),
+        0,
+        false
+    );
+
+    while (!result.empty() && result.back() == 0)
+        result.pop_back();
+
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Division
+// ---------------------------------------------------------------------------
+
+std::pair<std::vector<BigInt::Limb>, std::vector<BigInt::Limb>>
+divide_magnitude(
+    const std::vector<BigInt::Limb>& dividend,
+    const std::vector<BigInt::Limb>& divisor
+) {
+    using Limb = BigInt::Limb;
+
+    if (divisor.empty())
+        throw std::domain_error("BigInt division by zero");
+
+    if (dividend.empty())
+        return {{}, {}};
+
+    if (compare_magnitude_vectors(dividend, divisor) < 0)
+        return {{}, dividend};
+
+    // Single-limb divisor fast path.
+    if (divisor.size() == 1) {
+        const std::uint64_t d = divisor[0];
+        std::vector<Limb> quotient(dividend.size());
+        std::uint64_t remainder = 0;
+
+        for (std::size_t i = dividend.size(); i-- > 0;) {
+            const std::uint64_t current =
+                (remainder << 32) | dividend[i];
+
+            quotient[i] = static_cast<Limb>(current / d);
+            remainder = current % d;
+        }
+
+        while (!quotient.empty() && quotient.back() == 0)
+            quotient.pop_back();
+
+        std::vector<Limb> rest;
+        if (remainder != 0)
+            rest.push_back(static_cast<Limb>(remainder));
+
+        return {std::move(quotient), std::move(rest)};
+    }
+
+    // Knuth Algorithm D.
+    const std::size_t n = dividend.size();
+    const std::size_t m = divisor.size();
+
+    const int shift = std::countl_zero(divisor.back());
+    const unsigned normalized_shift = static_cast<unsigned>(shift);
+
+    std::vector<Limb> vn(m);
+    std::vector<Limb> un(n + 1, 0);
+
+    if (normalized_shift == 0) {
+        vn = divisor;
+        std::copy(dividend.begin(), dividend.end(), un.begin());
+    } else {
+        Limb carry = 0;
+
+        for (std::size_t i = 0; i < m; ++i) {
+            const std::uint64_t current =
+                (static_cast<std::uint64_t>(divisor[i])
+                    << normalized_shift)
+                | carry;
+
+            vn[i] = static_cast<Limb>(current);
+            carry = static_cast<Limb>(current >> 32);
+        }
+
+        carry = 0;
+
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t current =
+                (static_cast<std::uint64_t>(dividend[i])
+                    << normalized_shift)
+                | carry;
+
+            un[i] = static_cast<Limb>(current);
+            carry = static_cast<Limb>(current >> 32);
+        }
+
+        un[n] = carry;
+    }
+
+    std::vector<Limb> quotient(n - m + 1, 0);
+
+    const std::uint64_t base = LIMB_BASE;
+
+    for (std::size_t j = n - m + 1; j-- > 0;) {
+        const std::uint64_t numerator =
+            (static_cast<std::uint64_t>(un[j + m]) << 32)
+            | un[j + m - 1];
+
+        std::uint64_t qhat = numerator / vn[m - 1];
+        std::uint64_t rhat = numerator % vn[m - 1];
+
+        while (qhat >= base
+               || qhat * vn[m - 2]
+                    > ((rhat << 32) + un[j + m - 2])) {
+            --qhat;
+            rhat += vn[m - 1];
+
+            if (rhat >= base)
+                break;
+        }
+
+        std::uint64_t carry = 0;
+        std::uint32_t borrow = 0;
+
+        for (std::size_t i = 0; i < m; ++i) {
+            const std::uint64_t product =
+                qhat * vn[i] + carry;
+
+            carry = product >> 32;
+
+            const std::uint64_t sub =
+                static_cast<std::uint64_t>(static_cast<Limb>(product))
+                + borrow;
+
+            const std::uint64_t current = un[j + i];
+
+            un[j + i] = static_cast<Limb>(current - sub);
+            borrow = current < sub ? 1U : 0U;
+        }
+
+        const std::uint64_t sub_top = carry + borrow;
+        const std::uint64_t top = un[j + m];
+
+        un[j + m] = static_cast<Limb>(top - sub_top);
+
+        if (top < sub_top) {
+            // qhat was one too large; add the divisor back.
+            --qhat;
+
+            std::uint64_t add_carry = 0;
+
+            for (std::size_t i = 0; i < m; ++i) {
+                const std::uint64_t sum =
+                    static_cast<std::uint64_t>(un[j + i])
+                    + vn[i]
+                    + add_carry;
+
+                un[j + i] = static_cast<Limb>(sum);
+                add_carry = sum >> 32;
+            }
+
+            un[j + m] =
+                static_cast<Limb>(un[j + m] + add_carry);
+        }
+
+        quotient[j] = static_cast<Limb>(qhat);
+    }
+
+    while (!quotient.empty() && quotient.back() == 0)
+        quotient.pop_back();
+
+    std::vector<Limb> remainder(m);
+
+    if (normalized_shift == 0) {
+        std::copy(un.begin(), un.begin() + m, remainder.begin());
+    } else {
+        for (std::size_t i = 0; i < m; ++i) {
+            const std::uint64_t current =
+                static_cast<std::uint64_t>(un[i]) >> normalized_shift;
+
+            if (i + 1 < m) {
+                remainder[i] = static_cast<Limb>(
+                    current
+                    | (static_cast<std::uint64_t>(un[i + 1])
+                        << (32 - normalized_shift))
+                );
+            } else {
+                remainder[i] = static_cast<Limb>(current);
+            }
+        }
+    }
+
+    while (!remainder.empty() && remainder.back() == 0)
+        remainder.pop_back();
+
+    return {std::move(quotient), std::move(remainder)};
+}
+
+// In-place division of a limb vector by a small divisor.
+// Returns the remainder.
+std::uint32_t divide_small_vector(
+    std::vector<BigInt::Limb>& limbs,
+    std::uint32_t divisor
+) {
+    std::uint64_t remainder = 0;
+
+    for (std::size_t i = limbs.size(); i-- > 0;) {
+        const std::uint64_t current =
+            (remainder << 32) | limbs[i];
+
+        limbs[i] = static_cast<BigInt::Limb>(current / divisor);
+        remainder = current % divisor;
+    }
+
+    while (!limbs.empty() && limbs.back() == 0)
+        limbs.pop_back();
+
+    return static_cast<std::uint32_t>(remainder);
 }
 
 } // namespace
 
-BigInt::BigInt(std::int64_t value) {
-    std::uint64_t magnitude = magnitude_of(value);
+// ---------------------------------------------------------------------------
+// Construction and representation
+// ---------------------------------------------------------------------------
+
+void BigInt::assign_signed(std::int64_t value) {
+    limbs_.clear();
+    negative_ = false;
+
+    const std::uint64_t magnitude = magnitude_of(value);
 
     if (magnitude != 0) {
-        limbs_.push_back(
-            static_cast<Limb>(magnitude & LIMB_MASK)
-        );
+        limbs_.push_back(static_cast<Limb>(magnitude & LIMB_MASK));
 
-        Limb high = static_cast<Limb>(magnitude >> 32);
-
+        const Limb high = static_cast<Limb>(magnitude >> 32);
         if (high != 0)
             limbs_.push_back(high);
     }
@@ -43,12 +919,81 @@ BigInt::BigInt(std::int64_t value) {
     negative_ = value < 0 && magnitude != 0;
 }
 
-bool BigInt::is_zero() const noexcept {
-    return limbs_.empty();
+void BigInt::assign_unsigned(std::uint64_t value) {
+    limbs_.clear();
+    negative_ = false;
+
+    if (value == 0)
+        return;
+
+    limbs_.push_back(static_cast<Limb>(value & LIMB_MASK));
+
+    const Limb high = static_cast<Limb>(value >> 32);
+    if (high != 0)
+        limbs_.push_back(high);
 }
 
-bool BigInt::is_negative() const noexcept {
-    return negative_;
+BigInt::BigInt(std::string_view decimal) {
+    if (decimal.empty())
+        throw std::invalid_argument("BigInt: empty decimal string");
+
+    std::size_t position = 0;
+    bool negative = false;
+
+    if (decimal[position] == '+' || decimal[position] == '-') {
+        negative = decimal[position] == '-';
+        ++position;
+    }
+
+    if (position == decimal.size())
+        throw std::invalid_argument("BigInt: decimal string has no digits");
+
+    for (std::size_t i = position; i < decimal.size(); ++i) {
+        if (decimal[i] < '0' || decimal[i] > '9')
+            throw std::invalid_argument("BigInt: invalid decimal digit");
+    }
+
+    const auto parse_chunk = [&decimal](
+        std::size_t begin,
+        std::size_t count
+    ) -> std::uint32_t {
+        std::uint32_t value = 0;
+
+        for (std::size_t i = 0; i < count; ++i)
+            value = value * 10 + static_cast<std::uint32_t>(
+                decimal[begin + i] - '0'
+            );
+
+        return value;
+    };
+
+    const std::size_t digits = decimal.size() - position;
+    std::size_t first_count = digits % DECIMAL_CHUNK_DIGITS;
+
+    if (first_count == 0)
+        first_count = DECIMAL_CHUNK_DIGITS;
+
+    const std::uint32_t first = parse_chunk(position, first_count);
+
+    if (first != 0)
+        limbs_.push_back(first);
+
+    position += first_count;
+
+    while (position < decimal.size()) {
+        const std::size_t count = std::min<std::size_t>(
+            DECIMAL_CHUNK_DIGITS,
+            decimal.size() - position
+        );
+
+        multiply_small(DECIMAL_BASE);
+        add_small(parse_chunk(position, count));
+
+        position += count;
+    }
+
+    normalize();
+    negative_ = negative && !limbs_.empty();
 }
 
 void BigInt::normalize() noexcept {
@@ -59,108 +1004,153 @@ void BigInt::normalize() noexcept {
         negative_ = false;
 }
 
-int BigInt::compare_magnitude(
-    const BigInt& a,
-    const BigInt& b
-) noexcept {
-    if (a.limbs_.size() != b.limbs_.size())
-        return a.limbs_.size() < b.limbs_.size() ? -1 : 1;
+BigInt BigInt::from_limbs(std::vector<Limb> limbs) {
+    BigInt result;
+    result.limbs_ = std::move(limbs);
+    result.normalize();
+    return result;
+}
 
-    for (std::size_t i = a.limbs_.size(); i-- > 0;) {
-        if (a.limbs_[i] != b.limbs_[i])
-            return a.limbs_[i] < b.limbs_[i] ? -1 : 1;
+// ---------------------------------------------------------------------------
+// Inspection
+// ---------------------------------------------------------------------------
+
+bool BigInt::is_zero() const noexcept {
+    return limbs_.empty();
+}
+
+bool BigInt::is_negative() const noexcept {
+    return negative_;
+}
+
+bool BigInt::is_positive() const noexcept {
+    return !limbs_.empty() && !negative_;
+}
+
+std::size_t BigInt::limb_count() const noexcept {
+    return limbs_.size();
+}
+
+const std::vector<BigInt::Limb>& BigInt::magnitude_limbs() const noexcept {
+    return limbs_;
+}
+
+std::size_t BigInt::bit_length() const noexcept {
+    if (limbs_.empty())
+        return 0;
+
+    return (limbs_.size() - 1) * 32
+        + static_cast<std::size_t>(std::bit_width(limbs_.back()));
+}
+
+std::size_t BigInt::trailing_zero_count() const noexcept {
+    for (std::size_t i = 0; i < limbs_.size(); ++i) {
+        if (limbs_[i] != 0)
+            return i * 32 + static_cast<std::size_t>(
+                std::countr_zero(limbs_[i])
+            );
     }
 
     return 0;
 }
 
-int compare(const BigInt& a, const BigInt& b) noexcept {
-    if (a.negative_ != b.negative_)
-        return a.negative_ ? -1 : 1;
+bool BigInt::bit(std::size_t index) const noexcept {
+    const std::size_t limb_index = index / 32;
 
-    int result = BigInt::compare_magnitude(a, b);
+    if (limb_index >= limbs_.size())
+        return false;
 
-    return a.negative_ ? -result : result;
+    return ((limbs_[limb_index] >> (index % 32)) & 1U) != 0;
 }
 
-BigInt BigInt::add_magnitude(
-    const BigInt& a,
-    const BigInt& b
-) {
-    BigInt result;
+BigInt BigInt::abs() const {
+    BigInt result = *this;
+    result.negative_ = false;
+    return result;
+}
 
-    const std::size_t count = std::max(
-        a.limbs_.size(),
-        b.limbs_.size()
-    );
+BigInt BigInt::operator-() const {
+    BigInt result = *this;
 
-    result.limbs_.resize(count);
-
-    std::uint64_t carry = 0;
-
-    for (std::size_t i = 0; i < count; ++i) {
-        const std::uint64_t av =
-            i < a.limbs_.size() ? a.limbs_[i] : 0;
-
-        const std::uint64_t bv =
-            i < b.limbs_.size() ? b.limbs_[i] : 0;
-
-        const std::uint64_t sum = av + bv + carry;
-
-        result.limbs_[i] = static_cast<Limb>(sum & LIMB_MASK);
-        carry = sum >> 32;
-    }
-
-    if (carry)
-        result.limbs_.push_back(static_cast<Limb>(carry));
+    if (!result.is_zero())
+        result.negative_ = !result.negative_;
 
     return result;
 }
 
-BigInt BigInt::subtract_magnitude(
-    const BigInt& larger,
-    const BigInt& smaller
-) {
-    BigInt result;
-    result.limbs_.resize(larger.limbs_.size());
+BigInt& BigInt::negate() noexcept {
+    if (!limbs_.empty())
+        negative_ = !negative_;
 
-    std::uint64_t borrow = 0;
-
-    for (std::size_t i = 0; i < larger.limbs_.size(); ++i) {
-        const std::uint64_t a = larger.limbs_[i];
-
-        const std::uint64_t b =
-            (i < smaller.limbs_.size()
-                ? smaller.limbs_[i] : 0) + borrow;
-
-        result.limbs_[i] = static_cast<Limb>(a - b);
-        borrow = a < b ? 1 : 0;
-    }
-
-    result.normalize();
-    return result;
+    return *this;
 }
+
+// ---------------------------------------------------------------------------
+// Comparison
+// ---------------------------------------------------------------------------
+
+int BigInt::compare(const BigInt& other) const noexcept {
+    if (negative_ != other.negative_)
+        return negative_ ? -1 : 1;
+
+    const int magnitude = compare_magnitude_vectors(limbs_, other.limbs_);
+    return negative_ ? -magnitude : magnitude;
+}
+
+bool operator==(const BigInt& a, const BigInt& b) noexcept {
+    return a.negative_ == b.negative_ && a.limbs_ == b.limbs_;
+}
+
+bool operator!=(const BigInt& a, const BigInt& b) noexcept {
+    return !(a == b);
+}
+
+bool operator<(const BigInt& a, const BigInt& b) noexcept {
+    return a.compare(b) < 0;
+}
+
+bool operator>(const BigInt& a, const BigInt& b) noexcept {
+    return a.compare(b) > 0;
+}
+
+bool operator<=(const BigInt& a, const BigInt& b) noexcept {
+    return a.compare(b) <= 0;
+}
+
+bool operator>=(const BigInt& a, const BigInt& b) noexcept {
+    return a.compare(b) >= 0;
+}
+
+// ---------------------------------------------------------------------------
+// Addition and subtraction
+// ---------------------------------------------------------------------------
 
 BigInt operator+(const BigInt& a, const BigInt& b) {
     if (a.negative_ == b.negative_) {
-        BigInt result = BigInt::add_magnitude(a, b);
-        result.negative_ = a.negative_;
-        result.normalize();
+        BigInt result = BigInt::from_limbs(
+            add_magnitude_vectors(a.limbs_, b.limbs_)
+        );
+
+        if (!result.is_zero())
+            result.negative_ = a.negative_;
+
         return result;
     }
 
-    const int cmp = BigInt::compare_magnitude(a, b);
+    const int magnitude = compare_magnitude_vectors(a.limbs_, b.limbs_);
 
-    if (cmp == 0)
+    if (magnitude == 0)
         return BigInt{};
 
-    BigInt result = cmp > 0
-        ? BigInt::subtract_magnitude(a, b)
-        : BigInt::subtract_magnitude(b, a);
+    BigInt result = magnitude > 0
+        ? BigInt::from_limbs(
+            subtract_magnitude_vectors(a.limbs_, b.limbs_)
+        )
+        : BigInt::from_limbs(
+            subtract_magnitude_vectors(b.limbs_, a.limbs_)
+        );
 
-    result.negative_ = cmp > 0 ? a.negative_ : b.negative_;
-    result.normalize();
-
+    result.negative_ = magnitude > 0 ? a.negative_ : b.negative_;
     return result;
 }
 
@@ -183,170 +1173,17 @@ BigInt& BigInt::operator-=(const BigInt& rhs) {
     return *this;
 }
 
-bool operator==(const BigInt& a, const BigInt& b) noexcept {
-    return a.negative_ == b.negative_
-        && a.limbs_ == b.limbs_;
-}
-
-bool operator!=(const BigInt& a, const BigInt& b) noexcept {
-    return !(a == b);
-}
-
-bool operator<(const BigInt& a, const BigInt& b) noexcept {
-    return compare(a, b) < 0;
-}
-
-bool operator>(const BigInt& a, const BigInt& b) noexcept {
-    return compare(a, b) > 0;
-}
-
-bool operator<=(const BigInt& a, const BigInt& b) noexcept {
-    return compare(a, b) <= 0;
-}
-
-bool operator>=(const BigInt& a, const BigInt& b) noexcept {
-    return compare(a, b) >= 0;
-}
-
-// Shift a magnitude left by a number of 32-bit limbs.
-BigInt BigInt::shift_limbs(
-    const BigInt& value,
-    std::size_t count
-) {
-    BigInt result;
-
-    if (value.is_zero())
-        return result;
-
-    result.limbs_.resize(count, 0);
-
-    result.limbs_.insert(
-        result.limbs_.end(),
-        value.limbs_.begin(),
-        value.limbs_.end()
-    );
-
-    return result;
-}
-
-BigInt BigInt::lower_limbs(
-    const BigInt& value,
-    std::size_t count
-) {
-    BigInt result;
-
-    count = std::min(count, value.limbs_.size());
-
-    result.limbs_.assign(
-        value.limbs_.begin(),
-        value.limbs_.begin() + count
-    );
-
-    result.normalize();
-    return result;
-}
-
-BigInt BigInt::upper_limbs(
-    const BigInt& value,
-    std::size_t count
-) {
-    BigInt result;
-
-    if (count >= value.limbs_.size())
-        return result;
-
-    result.limbs_.assign(
-        value.limbs_.begin() + count,
-        value.limbs_.end()
-    );
-
-    result.normalize();
-    return result;
-}
-
-// Small-operand multiplication used as Karatsuba's base case.
-BigInt BigInt::schoolbook_multiply(
-    const BigInt& a,
-    const BigInt& b
-) {
-    BigInt result;
-
-    if (a.is_zero() || b.is_zero())
-        return result;
-
-    const std::size_t n = a.limbs_.size();
-    const std::size_t m = b.limbs_.size();
-
-    result.limbs_.assign(n + m, 0);
-
-    for (std::size_t i = 0; i < n; ++i) {
-        std::uint64_t carry = 0;
-
-        for (std::size_t j = 0; j < m; ++j) {
-            const std::uint64_t current =
-                static_cast<std::uint64_t>(a.limbs_[i])
-                * b.limbs_[j]
-                + result.limbs_[i + j]
-                + carry;
-
-            result.limbs_[i + j] =
-                static_cast<Limb>(current & LIMB_MASK);
-
-            carry = current >> 32;
-        }
-
-        result.limbs_[i + m] = static_cast<Limb>(carry);
-    }
-
-    result.normalize();
-    return result;
-}
-
-BigInt BigInt::karatsuba_multiply(
-    const BigInt& a,
-    const BigInt& b
-) {
-    if (a.is_zero() || b.is_zero())
-        return BigInt{};
-
-    const std::size_t n = std::max(
-        a.limbs_.size(),
-        b.limbs_.size()
-    );
-
-    if (n <= KARATSUBA_THRESHOLD)
-        return schoolbook_multiply(a, b);
-
-    const std::size_t split = n / 2;
-
-    const BigInt a0 = lower_limbs(a, split);
-    const BigInt a1 = upper_limbs(a, split);
-
-    const BigInt b0 = lower_limbs(b, split);
-    const BigInt b1 = upper_limbs(b, split);
-
-    const BigInt z0 = karatsuba_multiply(a0, b0);
-    const BigInt z2 = karatsuba_multiply(a1, b1);
-
-    BigInt z1 = karatsuba_multiply(a0 + a1, b0 + b1);
-
-    z1 -= z0;
-    z1 -= z2;
-
-    BigInt result =
-        z0
-        + shift_limbs(z1, split)
-        + shift_limbs(z2, split * 2);
-
-    result.normalize();
-    return result;
-}
+// ---------------------------------------------------------------------------
+// Multiplication
+// ---------------------------------------------------------------------------
 
 BigInt operator*(const BigInt& a, const BigInt& b) {
-    BigInt result = BigInt::karatsuba_multiply(a, b);
+    BigInt result = BigInt::from_limbs(
+        multiply_magnitude(a.limbs_, b.limbs_)
+    );
 
-    result.negative_ =
-        !result.is_zero() && (a.negative_ != b.negative_);
+    result.negative_ = !result.is_zero()
+        && (a.negative_ != b.negative_);
 
     return result;
 }
@@ -356,12 +1193,527 @@ BigInt& BigInt::operator*=(const BigInt& rhs) {
     return *this;
 }
 
-BigInt BigInt::from_limbs(std::vector<Limb> limbs) {
-    BigInt result;
-    result.limbs_ = std::move(limbs);
-    result.normalize();
+// ---------------------------------------------------------------------------
+// Division and modulo
+// ---------------------------------------------------------------------------
+
+std::pair<BigInt, BigInt> BigInt::divmod(
+    const BigInt& dividend,
+    const BigInt& divisor
+) {
+    if (divisor.is_zero())
+        throw std::domain_error("BigInt division by zero");
+
+    auto [quotient_limbs, remainder_limbs] = divide_magnitude(
+        dividend.limbs_,
+        divisor.limbs_
+    );
+
+    BigInt quotient = BigInt::from_limbs(std::move(quotient_limbs));
+    BigInt remainder = BigInt::from_limbs(std::move(remainder_limbs));
+
+    quotient.negative_ = !quotient.is_zero()
+        && (dividend.negative_ != divisor.negative_);
+
+    // Truncation toward zero: the remainder has the dividend's sign.
+    remainder.negative_ = !remainder.is_zero() && dividend.negative_;
+
+    return {std::move(quotient), std::move(remainder)};
+}
+
+BigInt operator/(const BigInt& a, const BigInt& b) {
+    return BigInt::divmod(a, b).first;
+}
+
+BigInt operator%(const BigInt& a, const BigInt& b) {
+    return BigInt::divmod(a, b).second;
+}
+
+BigInt& BigInt::operator/=(const BigInt& rhs) {
+    *this = *this / rhs;
+    return *this;
+}
+
+BigInt& BigInt::operator%=(const BigInt& rhs) {
+    *this = *this % rhs;
+    return *this;
+}
+
+// ---------------------------------------------------------------------------
+// Shifts
+// ---------------------------------------------------------------------------
+
+BigInt& BigInt::operator<<=(std::size_t bits) {
+    if (is_zero() || bits == 0)
+        return *this;
+
+    const std::size_t words = bits / 32;
+    const unsigned remainder = static_cast<unsigned>(bits % 32);
+
+    if (words != 0)
+        limbs_.insert(limbs_.begin(), words, Limb{0});
+
+    if (remainder != 0) {
+        Limb carry = 0;
+
+        for (Limb& limb : limbs_) {
+            const std::uint64_t current =
+                (static_cast<std::uint64_t>(limb) << remainder)
+                | carry;
+
+            limb = static_cast<Limb>(current);
+            carry = static_cast<Limb>(current >> 32);
+        }
+
+        if (carry != 0)
+            limbs_.push_back(carry);
+    }
+
+    return *this;
+}
+
+BigInt& BigInt::operator>>=(std::size_t bits) {
+    if (is_zero() || bits == 0)
+        return *this;
+
+    const std::size_t words = bits / 32;
+    const unsigned remainder = static_cast<unsigned>(bits % 32);
+    const bool was_negative = negative_;
+    bool dropped_bits = false;
+
+    if (words >= limbs_.size()) {
+        dropped_bits = !limbs_.empty();
+        limbs_.clear();
+
+        if (was_negative && dropped_bits) {
+            // floor(-m / 2^bits) == -1 when 0 < m < 2^bits.
+            limbs_.push_back(1);
+            negative_ = true;
+        } else {
+            negative_ = false;
+        }
+
+        return *this;
+    }
+
+    for (std::size_t i = 0; i < words; ++i) {
+        if (limbs_[i] != 0)
+            dropped_bits = true;
+    }
+
+    if (remainder != 0) {
+        const Limb mask = static_cast<Limb>(
+            (std::uint64_t{1} << remainder) - 1
+        );
+
+        if ((limbs_[words] & mask) != 0)
+            dropped_bits = true;
+    }
+
+    std::vector<Limb> shifted(limbs_.begin() + words, limbs_.end());
+
+    if (remainder != 0) {
+        for (std::size_t i = 0; i < shifted.size(); ++i) {
+            const std::uint64_t current =
+                static_cast<std::uint64_t>(shifted[i]) >> remainder;
+
+            if (i + 1 < shifted.size()) {
+                const std::uint64_t high =
+                    static_cast<std::uint64_t>(shifted[i + 1])
+                    << (32 - remainder);
+
+                shifted[i] = static_cast<Limb>(current | high);
+            } else {
+                shifted[i] = static_cast<Limb>(current);
+            }
+        }
+    }
+
+    limbs_ = std::move(shifted);
+    normalize();
+
+    if (was_negative && dropped_bits) {
+        // Round toward negative infinity.  If normalization turned the
+        // magnitude into zero, the floor is -1.
+        if (limbs_.empty()) {
+            limbs_.push_back(1);
+            negative_ = true;
+            return *this;
+        }
+
+        std::uint64_t carry = 1;
+
+        for (Limb& limb : limbs_) {
+            const std::uint64_t sum =
+                static_cast<std::uint64_t>(limb) + carry;
+
+            limb = static_cast<Limb>(sum);
+            carry = sum >> 32;
+
+            if (carry == 0)
+                break;
+        }
+
+        if (carry != 0)
+            limbs_.push_back(static_cast<Limb>(carry));
+    }
+
+    return *this;
+}
+
+BigInt operator<<(BigInt value, std::size_t bits) {
+    value <<= bits;
+    return value;
+}
+
+BigInt operator>>(BigInt value, std::size_t bits) {
+    value >>= bits;
+    return value;
+}
+
+// ---------------------------------------------------------------------------
+// Small-integer operations
+// ---------------------------------------------------------------------------
+
+BigInt& BigInt::multiply_small(std::uint32_t value) {
+    if (value == 0 || is_zero()) {
+        limbs_.clear();
+        negative_ = false;
+        return *this;
+    }
+
+    std::uint64_t carry = 0;
+
+    for (Limb& limb : limbs_) {
+        const std::uint64_t current =
+            static_cast<std::uint64_t>(limb) * value + carry;
+
+        limb = static_cast<Limb>(current);
+        carry = current >> 32;
+    }
+
+    if (carry != 0)
+        limbs_.push_back(static_cast<Limb>(carry));
+
+    return *this;
+}
+
+BigInt& BigInt::add_small(std::uint32_t value) {
+    if (value == 0)
+        return *this;
+
+    if (!negative_) {
+        std::uint64_t carry = value;
+
+        for (Limb& limb : limbs_) {
+            const std::uint64_t sum =
+                static_cast<std::uint64_t>(limb) + carry;
+
+            limb = static_cast<Limb>(sum);
+            carry = sum >> 32;
+
+            if (carry == 0)
+                break;
+        }
+
+        if (carry != 0)
+            limbs_.push_back(static_cast<Limb>(carry));
+
+        return *this;
+    }
+
+    const std::uint64_t magnitude =
+        limbs_.empty() ? 0 : limbs_[0];
+
+    if (limbs_.size() > 1 || magnitude > value) {
+        std::uint64_t borrow = value;
+
+        for (Limb& limb : limbs_) {
+            const std::uint64_t current = limb;
+
+            if (current < borrow) {
+                limb = static_cast<Limb>(
+                    current + LIMB_BASE - borrow
+                );
+                borrow = 1;
+            } else {
+                limb = static_cast<Limb>(current - borrow);
+                borrow = 0;
+
+                if (borrow == 0)
+                    break;
+            }
+        }
+
+        normalize();
+        return *this;
+    }
+
+    // |*this| <= value: the result is positive (or zero).
+    const std::uint64_t difference = static_cast<std::uint64_t>(value) - magnitude;
+    limbs_.clear();
+    negative_ = false;
+
+    if (difference != 0) {
+        limbs_.push_back(static_cast<Limb>(difference));
+
+        const Limb high = static_cast<Limb>(difference >> 32);
+        if (high != 0)
+            limbs_.push_back(high);
+    }
+
+    return *this;
+}
+
+BigInt& BigInt::subtract_small(std::uint32_t value) {
+    if (value == 0)
+        return *this;
+
+    if (negative_) {
+        std::uint64_t carry = value;
+
+        for (Limb& limb : limbs_) {
+            const std::uint64_t sum =
+                static_cast<std::uint64_t>(limb) + carry;
+
+            limb = static_cast<Limb>(sum);
+            carry = sum >> 32;
+
+            if (carry == 0)
+                break;
+        }
+
+        if (carry != 0)
+            limbs_.push_back(static_cast<Limb>(carry));
+
+        return *this;
+    }
+
+    const std::uint64_t magnitude =
+        limbs_.empty() ? 0 : limbs_[0];
+
+    if (limbs_.size() > 1 || magnitude >= value) {
+        std::uint64_t borrow = value;
+
+        for (Limb& limb : limbs_) {
+            const std::uint64_t current = limb;
+
+            if (current < borrow) {
+                limb = static_cast<Limb>(
+                    current + LIMB_BASE - borrow
+                );
+                borrow = 1;
+            } else {
+                limb = static_cast<Limb>(current - borrow);
+                borrow = 0;
+
+                if (borrow == 0)
+                    break;
+            }
+        }
+
+        normalize();
+        return *this;
+    }
+
+    // |*this| < value: the result is negative.
+    const std::uint64_t difference = value - magnitude;
+    limbs_.clear();
+    negative_ = true;
+
+    if (difference != 0) {
+        limbs_.push_back(static_cast<Limb>(difference));
+
+        const Limb high = static_cast<Limb>(difference >> 32);
+        if (high != 0)
+            limbs_.push_back(high);
+    }
+
+    return *this;
+}
+
+std::uint32_t BigInt::divide_small(std::uint32_t divisor) {
+    if (divisor == 0)
+        throw std::domain_error("BigInt division by zero");
+
+    std::uint64_t remainder = 0;
+
+    for (std::size_t i = limbs_.size(); i-- > 0;) {
+        const std::uint64_t current =
+            (remainder << 32) | limbs_[i];
+
+        limbs_[i] = static_cast<Limb>(current / divisor);
+        remainder = current % divisor;
+    }
+
+    normalize();
+    return static_cast<std::uint32_t>(remainder);
+}
+
+std::uint32_t BigInt::mod_small(std::uint32_t divisor) const {
+    if (divisor == 0)
+        throw std::domain_error("BigInt division by zero");
+
+    std::uint64_t remainder = 0;
+
+    for (std::size_t i = limbs_.size(); i-- > 0;) {
+        const std::uint64_t current =
+            (remainder << 32) | limbs_[i];
+
+        remainder = current % divisor;
+    }
+
+    return static_cast<std::uint32_t>(remainder);
+}
+
+// ---------------------------------------------------------------------------
+// Exponentiation and integer square root
+// ---------------------------------------------------------------------------
+
+BigInt BigInt::pow(std::uint64_t exponent) const {
+    BigInt result(1);
+    BigInt base = *this;
+
+    while (exponent != 0) {
+        if ((exponent & 1) != 0)
+            result *= base;
+
+        exponent >>= 1;
+
+        if (exponent != 0)
+            base *= base;
+    }
+
     return result;
 }
+
+BigInt BigInt::isqrt() const {
+    if (negative_)
+        throw std::domain_error("BigInt isqrt of negative value");
+
+    if (is_zero())
+        return BigInt{};
+
+    // Start at a power of two >= sqrt(value).
+    BigInt estimate = BigInt(1) << ((bit_length() + 1) / 2);
+
+    while (true) {
+        BigInt next = (estimate + (*this / estimate)) >> 1;
+
+        if (next >= estimate)
+            return estimate;
+
+        estimate = std::move(next);
+    }
+}
+
+BigInt BigInt::gcd(BigInt a, BigInt b) {
+    a = a.abs(); b = b.abs();
+    while (!b.is_zero()) {
+        BigInt r = a % b;
+        a = std::move(b); b = std::move(r);
+    }
+    return a;
+}
+
+std::tuple<BigInt, BigInt, BigInt> BigInt::extended_gcd(
+    const BigInt& a, const BigInt& b
+) {
+    BigInt old_r = a.abs(), r = b.abs();
+    BigInt old_s(1), s(0), old_t(0), t(1);
+    while (!r.is_zero()) {
+        BigInt q = old_r / r;
+        BigInt next_r = old_r - q * r;
+        old_r = std::move(r); r = std::move(next_r);
+        BigInt next_s = old_s - q * s;
+        old_s = std::move(s); s = std::move(next_s);
+        BigInt next_t = old_t - q * t;
+        old_t = std::move(t); t = std::move(next_t);
+    }
+    if (a.is_negative()) old_s.negate();
+    if (b.is_negative()) old_t.negate();
+    return {old_r, old_s, old_t};
+}
+
+BigInt BigInt::mod_pow(BigInt base, const BigInt& exponent,
+                       const BigInt& modulus) {
+    if (exponent.is_negative())
+        throw std::domain_error("negative modular exponent");
+    if (modulus <= BigInt(0))
+        throw std::domain_error("modular exponentiation requires positive modulus");
+    if (modulus == BigInt(1)) return BigInt(0);
+    base %= modulus;
+    if (base.is_negative()) base += modulus;
+    BigInt e = exponent;
+    BigInt result = BigInt(1) % modulus;
+    while (!e.is_zero()) {
+        if (e.bit(0)) result = (result * base) % modulus;
+        e >>= 1;
+        if (!e.is_zero()) base = (base * base) % modulus;
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-width conversion
+// ---------------------------------------------------------------------------
+
+std::int64_t BigInt::to_int64() const {
+    if (limbs_.size() > 2)
+        throw std::overflow_error("BigInt value does not fit in int64_t");
+
+    std::uint64_t magnitude = 0;
+
+    if (!limbs_.empty()) {
+        magnitude = limbs_[0];
+
+        if (limbs_.size() > 1)
+            magnitude |= static_cast<std::uint64_t>(limbs_[1]) << 32;
+    }
+
+    constexpr std::uint64_t positive_limit =
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    constexpr std::uint64_t negative_limit =
+        positive_limit + 1;
+
+    if (negative_) {
+        if (magnitude > negative_limit)
+            throw std::overflow_error("BigInt value does not fit in int64_t");
+
+        if (magnitude == negative_limit)
+            return std::numeric_limits<std::int64_t>::min();
+
+        return -static_cast<std::int64_t>(magnitude);
+    }
+
+    if (magnitude > positive_limit)
+        throw std::overflow_error("BigInt value does not fit in int64_t");
+
+    return static_cast<std::int64_t>(magnitude);
+}
+
+std::uint64_t BigInt::to_uint64() const {
+    if (negative_ && !is_zero())
+        throw std::overflow_error("BigInt value does not fit in uint64_t");
+
+    if (limbs_.size() > 2)
+        throw std::overflow_error("BigInt value does not fit in uint64_t");
+
+    std::uint64_t magnitude = 0;
+
+    if (!limbs_.empty()) {
+        magnitude = limbs_[0];
+
+        if (limbs_.size() > 1)
+            magnitude |= static_cast<std::uint64_t>(limbs_[1]) << 32;
+    }
+
+    return magnitude;
+}
+
+// ---------------------------------------------------------------------------
+// Decimal formatting
+// ---------------------------------------------------------------------------
 
 std::string BigInt::to_string() const {
     if (is_zero())
@@ -370,38 +1722,32 @@ std::string BigInt::to_string() const {
     std::vector<Limb> work = limbs_;
     std::vector<std::uint32_t> chunks;
 
-    while (!work.empty()) {
-        std::uint64_t remainder = 0;
+    while (!work.empty())
+        chunks.push_back(divide_small_vector(work, DECIMAL_BASE));
 
-        for (std::size_t i = work.size(); i-- > 0;) {
-            const std::uint64_t current =
-                (remainder << 32) | work[i];
-
-            work[i] = static_cast<Limb>(
-                current / 1'000'000'000ULL
-            );
-
-            remainder = current % 1'000'000'000ULL;
-        }
-
-        chunks.push_back(static_cast<std::uint32_t>(remainder));
-
-        while (!work.empty() && work.back() == 0)
-            work.pop_back();
-    }
-
-    std::ostringstream out;
+    std::string result;
+    result.reserve(chunks.size() * DECIMAL_CHUNK_DIGITS + 1);
 
     if (negative_)
-        out << '-';
+        result.push_back('-');
 
-    out << chunks.back();
+    result += std::to_string(chunks.back());
 
     for (std::size_t i = chunks.size() - 1; i-- > 0;) {
-        out << std::setw(9)
-            << std::setfill('0')
-            << chunks[i];
+        const std::string chunk = std::to_string(chunks[i]);
+        result.append(DECIMAL_CHUNK_DIGITS - chunk.size(), '0');
+        result += chunk;
     }
 
-    return out.str();
+    return result;
 }
+
+#ifdef BIGINT_ENABLE_MUL_STATS
+BigIntMulStats bigint_mul_stats() noexcept {
+    return g_mul_stats;
+}
+
+void bigint_reset_mul_stats() noexcept {
+    g_mul_stats = BigIntMulStats{};
+}
+#endif
