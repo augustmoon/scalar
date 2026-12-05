@@ -1,17 +1,26 @@
 #include "pi.hpp"
+#include "checkpoint.hpp"
 
 #include "bigint.hpp"
 #include "fixed_point.hpp"
 #include "parallel_control.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <future>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace {
+
 struct Split { BigInt p, q, t; };
+
+std::atomic<bool> g_interrupted{false};
 
 Split binary_split(std::size_t a, std::size_t b, unsigned parallel_depth = 0) {
     if (b - a == 1) {
@@ -58,6 +67,116 @@ std::string round_extra_digit(std::string value,std::size_t digits) {
     return fixed_decimal(std::move(rounded),digits);
 }
 
+BigInt compute_pi_work_from_qt(
+    std::size_t fractional_digits,
+    std::size_t guard,
+    const BigInt& Q,
+    const BigInt& T
+) {
+    const std::size_t work = fractional_digits + guard;
+    const auto root_start = std::chrono::steady_clock::now();
+    BigInt scale = BigInt(10).pow(static_cast<std::uint64_t>(work));
+    BigInt sqrt_scaled = (BigInt(10'005) * scale * scale).isqrt();
+    const auto root_done = std::chrono::steady_clock::now();
+    BigInt pi_work = BigInt(426'880) * sqrt_scaled * Q / T;
+    const auto division_done = std::chrono::steady_clock::now();
+    BigInt result = pi_work / BigInt(10).pow(static_cast<std::uint64_t>(guard));
+    const auto done = std::chrono::steady_clock::now();
+    if (std::getenv("SCALAR_PROFILE")) {
+        const auto seconds = [](auto begin, auto end) {
+            return std::chrono::duration<double>(end - begin).count();
+        };
+        std::cerr << "PROFILE final-root=" << seconds(root_start, root_done)
+                  << " final-division=" << seconds(root_done, division_done)
+                  << " guard-trim=" << seconds(division_done, done) << '\n';
+    }
+    return result;
+}
+
+void throw_if_interrupted(const std::string& checkpoint_path, bool checkpoint_saved) {
+    if (!g_interrupted.load(std::memory_order_relaxed))
+        return;
+    if (checkpoint_saved) {
+        throw std::runtime_error(
+            "computation interrupted; checkpoint saved at " + checkpoint_path);
+    }
+    throw std::runtime_error(
+        "computation interrupted before the first checkpoint; no checkpoint was saved");
+}
+
+std::string stabilize_pi_from_qt(
+    std::size_t fractional_digits,
+    const BigInt& Q,
+    const BigInt& T,
+    const std::string& checkpoint_path,
+    bool checkpoint_saved
+) {
+    constexpr std::size_t first_guard = 12;
+    throw_if_interrupted(checkpoint_path, checkpoint_saved);
+    BigInt previous = compute_pi_work_from_qt(
+        fractional_digits, first_guard, Q, T);
+    for (std::size_t guard = first_guard * 2; guard <= 192; guard *= 2) {
+        throw_if_interrupted(checkpoint_path, checkpoint_saved);
+        BigInt candidate = compute_pi_work_from_qt(
+            fractional_digits, guard, Q, T);
+        if (candidate == previous)
+            return fixed_decimal(std::move(previous), fractional_digits);
+        previous = std::move(candidate);
+    }
+    throw std::runtime_error("pi result did not stabilize with additional guard digits");
+}
+
+bool certify_pi_from_qt(
+    std::size_t fractional_digits,
+    std::size_t terms,
+    const BigInt& P,
+    const BigInt& Q,
+    const BigInt& T,
+    std::string& result
+) {
+    constexpr std::size_t guard = 12;
+    const std::size_t work = fractional_digits + guard;
+    const BigInt scale = BigInt(10).pow(static_cast<std::uint64_t>(work));
+    const BigInt sqrt_floor = (BigInt(10'005) * scale * scale).isqrt();
+
+    // Chudnovsky terms alternate and decrease in magnitude. The exact first
+    // omitted term bounds the remaining tail, so the finite series lies in
+    // this rational interval.
+    const Split omitted = binary_split(terms, terms + 1);
+    const BigInt omitted_abs = (P * omitted.t).abs();
+    const BigInt lower_sum = T * omitted.q - omitted_abs;
+    const BigInt upper_sum = T * omitted.q + omitted_abs;
+    if (lower_sum <= BigInt(0))
+        return false;
+
+    if (Q <= BigInt(0) || omitted.q <= BigInt(0))
+        return false;
+
+    const BigInt lower_pi_numerator =
+        BigInt(426'880) * sqrt_floor * omitted.q;
+    const BigInt upper_pi_numerator =
+        (BigInt(426'880) * sqrt_floor +
+         BigInt(426'880)) * omitted.q;
+    const BigInt guard_scale =
+        BigInt(10).pow(static_cast<std::uint64_t>(guard));
+    const BigInt lower_pi_denominator = upper_sum * guard_scale;
+    const BigInt upper_pi_denominator = lower_sum * guard_scale;
+
+    const BigInt lower_digits =
+        (lower_pi_numerator * Q) / lower_pi_denominator;
+    const BigInt upper_digits =
+        (upper_pi_numerator * Q) / upper_pi_denominator;
+    if (lower_digits != upper_digits) {
+        if (std::getenv("SCALAR_PROFILE"))
+            std::cerr << "PROFILE certificate-ambiguous lower="
+                      << lower_digits.to_string() << " upper="
+                      << upper_digits.to_string() << '\n';
+        return false;
+    }
+    result = fixed_decimal(lower_digits, fractional_digits);
+    return true;
+}
+
 BigInt scaled_pi(std::size_t fractional_digits, std::size_t guard,
                 bool parallel) {
     const std::size_t work = fractional_digits + guard;
@@ -68,7 +187,202 @@ BigInt scaled_pi(std::size_t fractional_digits, std::size_t guard,
     BigInt pi_work = BigInt(426'880) * sqrt_scaled * s.q / s.t;
     return pi_work / BigInt(10).pow(static_cast<std::uint64_t>(guard));
 }
+
+void run_chunked_binary_split(
+    std::size_t terms,
+    std::size_t chunk_size,
+    unsigned parallel_depth,
+    std::size_t checkpoint_interval,
+    const std::string& checkpoint_path,
+    std::size_t fractional_digits,
+    std::size_t guard_digits,
+    Split& accumulator,
+    bool& have_accumulator,
+    std::size_t& next_chunk,
+    std::size_t& next_chunk_out,
+    bool& resumed_from_checkpoint,
+    bool& checkpoint_saved,
+    scalar::CheckpointAlgorithm checkpoint_algorithm =
+        scalar::CheckpointAlgorithm::Chudnovsky
+) {
+    std::size_t total_chunks = (terms + chunk_size - 1) / chunk_size;
+    std::size_t chunks_since_checkpoint = 0;
+    std::size_t completed_next = next_chunk;
+    std::size_t last_saved_next = next_chunk;
+
+    // Try to load an existing checkpoint if we haven't already loaded one.
+    if (!have_accumulator) {
+        auto load_result = scalar::load_checkpoint(
+            checkpoint_path,
+            static_cast<std::int64_t>(checkpoint_algorithm),
+            fractional_digits,
+            static_cast<std::int64_t>(parallel_depth),
+            static_cast<std::uint64_t>(guard_digits)
+        );
+        if (load_result.found) {
+            if (!load_result.valid) {
+                throw std::runtime_error(
+                    "checkpoint is invalid or corrupted: " + load_result.error);
+            }
+            if (!load_result.compatible) {
+                throw std::runtime_error(
+                    "checkpoint is incompatible with requested computation: " +
+                    load_result.error);
+            }
+            accumulator.p = load_result.payload.P;
+            accumulator.q = load_result.payload.Q;
+            accumulator.t = load_result.payload.T;
+            next_chunk = load_result.payload.next_chunk;
+            completed_next = next_chunk;
+            last_saved_next = next_chunk;
+            chunk_size = load_result.payload.chunk_size;
+            total_chunks = load_result.payload.total_chunks;
+            parallel_depth = static_cast<unsigned>(load_result.payload.parallel_depth);
+            have_accumulator = true;
+            resumed_from_checkpoint = true;
+            checkpoint_saved = true;
+        } else {
+            resumed_from_checkpoint = false;
+        }
+    }
+
+    for (std::size_t ci = next_chunk; ci < total_chunks; ++ci) {
+        if (g_interrupted.load(std::memory_order_relaxed))
+            break;
+
+        std::size_t a = ci * chunk_size;
+        std::size_t b = std::min(a + chunk_size, terms);
+
+        Split chunk = binary_split(a, b, parallel_depth);
+
+        if (!have_accumulator) {
+            accumulator = std::move(chunk);
+            have_accumulator = true;
+        } else {
+            accumulator = {
+                accumulator.p * chunk.p,
+                accumulator.q * chunk.q,
+                accumulator.t * chunk.q + accumulator.p * chunk.t
+            };
+        }
+
+        completed_next = ci + 1;
+        ++chunks_since_checkpoint;
+
+        bool time_to_checkpoint = false;
+        if (checkpoint_interval > 0 &&
+            chunks_since_checkpoint >= checkpoint_interval) {
+            time_to_checkpoint = true;
+        }
+
+        bool interrupted_now = g_interrupted.load(std::memory_order_relaxed);
+        if (time_to_checkpoint || interrupted_now) {
+            scalar::CheckpointHeader header{
+                scalar::CHECKPOINT_MAGIC,
+                scalar::CHECKPOINT_FORMAT_VERSION,
+                static_cast<std::uint32_t>(checkpoint_algorithm),
+                static_cast<std::uint64_t>(fractional_digits),
+                static_cast<std::uint64_t>(guard_digits),
+                static_cast<std::uint8_t>(parallel_depth != 0 ? 1 : 0),
+                0  // round_nearest
+            };
+            scalar::CheckpointPayload payload;
+            payload.master_phase = static_cast<std::uint64_t>(
+                scalar::MasterPhase::ChudnovskySplit);
+            payload.parallel_depth = parallel_depth;
+            payload.guard_digits = guard_digits;
+            payload.chunk_size = chunk_size;
+            payload.total_chunks = total_chunks;
+            payload.next_chunk = completed_next;
+            payload.P = accumulator.p;
+            payload.Q = accumulator.q;
+            payload.T = accumulator.t;
+
+            if (!scalar::write_checkpoint(checkpoint_path, header, payload)) {
+                throw std::runtime_error("failed to write checkpoint");
+            }
+            checkpoint_saved = true;
+            last_saved_next = completed_next;
+
+            chunks_since_checkpoint = 0;
+
+            if (interrupted_now) {
+                next_chunk_out = completed_next;
+                return;
+            }
+        }
+    }
+
+    // If we were interrupted between chunks (before a periodic checkpoint),
+    // save the accumulator now so progress is not lost.
+    if (g_interrupted.load(std::memory_order_relaxed) && have_accumulator) {
+        scalar::CheckpointHeader header{
+            scalar::CHECKPOINT_MAGIC,
+            scalar::CHECKPOINT_FORMAT_VERSION,
+            static_cast<std::uint32_t>(checkpoint_algorithm),
+            static_cast<std::uint64_t>(fractional_digits),
+            static_cast<std::uint64_t>(guard_digits),
+            static_cast<std::uint8_t>(parallel_depth != 0 ? 1 : 0),
+            0  // round_nearest
+        };
+        scalar::CheckpointPayload payload;
+        payload.master_phase = static_cast<std::uint64_t>(
+            scalar::MasterPhase::ChudnovskySplit);
+        payload.parallel_depth = parallel_depth;
+        payload.guard_digits = guard_digits;
+        payload.chunk_size = chunk_size;
+        payload.total_chunks = total_chunks;
+        payload.next_chunk = completed_next;
+        payload.P = accumulator.p;
+        payload.Q = accumulator.q;
+        payload.T = accumulator.t;
+
+        if (!scalar::write_checkpoint(checkpoint_path, header, payload)) {
+            throw std::runtime_error("failed to write checkpoint");
+        }
+        checkpoint_saved = true;
+        last_saved_next = completed_next;
+        next_chunk_out = completed_next;
+        return;
+    }
+
+    // If the final chunk did not coincide with a periodic save, persist the
+    // completed split so the (potentially expensive) guard-digit phase can be
+    // resumed without redoing any binary splitting.
+    if (completed_next == total_chunks && last_saved_next != total_chunks &&
+        (checkpoint_interval > 0 || checkpoint_saved)) {
+        scalar::CheckpointHeader header{
+            scalar::CHECKPOINT_MAGIC,
+            scalar::CHECKPOINT_FORMAT_VERSION,
+            static_cast<std::uint32_t>(checkpoint_algorithm),
+            static_cast<std::uint64_t>(fractional_digits),
+            static_cast<std::uint64_t>(guard_digits),
+            static_cast<std::uint8_t>(parallel_depth != 0 ? 1 : 0),
+            0  // round_nearest
+        };
+        scalar::CheckpointPayload payload;
+        payload.master_phase = static_cast<std::uint64_t>(
+            scalar::MasterPhase::ChudnovskySplit);
+        payload.parallel_depth = parallel_depth;
+        payload.guard_digits = guard_digits;
+        payload.chunk_size = chunk_size;
+        payload.total_chunks = total_chunks;
+        payload.next_chunk = total_chunks;
+        payload.P = accumulator.p;
+        payload.Q = accumulator.q;
+        payload.T = accumulator.t;
+
+        if (!scalar::write_checkpoint(checkpoint_path, header, payload)) {
+            throw std::runtime_error("failed to write checkpoint");
+        }
+        checkpoint_saved = true;
+        last_saved_next = total_chunks;
+    }
+
+    next_chunk_out = total_chunks;
 }
+
+} // anonymous namespace
 
 std::string compute_pi(std::size_t fractional_digits, bool parallel) {
     scalar_detail::ParallelMultiplyGuard no_nested_multiply(!parallel);
@@ -124,3 +438,278 @@ std::string compute_pi_agm_rounded(std::size_t fractional_digits) {
         throw std::length_error("requested pi precision is too large");
     return round_extra_digit(compute_pi_agm(fractional_digits+1),fractional_digits);
 }
+
+// ===========================================================================
+// Checkpoint-aware Chudnovsky computation
+// ===========================================================================
+
+namespace scalar {
+
+namespace {
+
+/**
+ * Concrete plan for the master mix pipeline:
+ *   Chudnovsky -> binary-split chunks -> BigInt's size-based multiply dispatch.
+ *
+ * Parallel depth controls the split tree; BigInt chooses schoolbook,
+ * Karatsuba, Toom-3, or NTT (if enabled) from the actual operand limb counts.
+ */
+struct MixAlgoPlan {
+    std::size_t terms;
+    std::size_t chunk_size;
+    unsigned parallel_depth;
+    static constexpr std::size_t guard_digits = 12;
+};
+
+MixAlgoPlan make_mix_algo_plan(
+    std::size_t fractional_digits,
+    bool parallel,
+    unsigned parallel_depth
+) {
+    if (fractional_digits > std::numeric_limits<std::size_t>::max() - 192)
+        throw std::length_error("requested pi precision is too large");
+    if (parallel && parallel_depth == 0)
+        parallel_depth = 2;
+    if (!parallel)
+        parallel_depth = 0;
+
+    const std::size_t work = fractional_digits + MixAlgoPlan::guard_digits;
+    const std::size_t terms = work / 14 + 2;
+    // Target roughly 64 chunks; each chunk is at least 1 term.
+    std::size_t chunk_size = terms / 64;
+    if (chunk_size == 0)
+        chunk_size = 1;
+    return {terms, chunk_size, parallel_depth};
+}
+
+std::string run_mix_algo_pipeline(
+    std::size_t fractional_digits,
+    bool parallel,
+    unsigned parallel_depth,
+    const std::string& checkpoint_path,
+    std::size_t checkpoint_interval,
+    bool& resumed_from_checkpoint,
+    scalar::CheckpointAlgorithm checkpoint_algorithm
+) {
+    resumed_from_checkpoint = false;
+    const MixAlgoPlan plan =
+        make_mix_algo_plan(fractional_digits, parallel, parallel_depth);
+    scalar_detail::ParallelMultiplyGuard no_nested_multiply(!parallel);
+
+    Split accumulator;
+    bool have_accumulator = false;
+    bool checkpoint_saved = false;
+    std::size_t next_chunk = 0;
+    const auto split_start = std::chrono::steady_clock::now();
+    run_chunked_binary_split(
+        plan.terms, plan.chunk_size, plan.parallel_depth, checkpoint_interval,
+        checkpoint_path, fractional_digits, MixAlgoPlan::guard_digits,
+        accumulator, have_accumulator, next_chunk, next_chunk,
+        resumed_from_checkpoint, checkpoint_saved, checkpoint_algorithm
+    );
+    const auto split_done = std::chrono::steady_clock::now();
+    if (std::getenv("SCALAR_PROFILE"))
+        std::cerr << "PROFILE binary-split="
+                  << std::chrono::duration<double>(split_done - split_start).count()
+                  << '\n';
+
+    if (g_interrupted.load(std::memory_order_relaxed))
+        throw_if_interrupted(checkpoint_path, checkpoint_saved);
+
+    const auto final_start = std::chrono::steady_clock::now();
+    std::string result;
+    const bool certified = certify_pi_from_qt(
+        fractional_digits, plan.terms, accumulator.p, accumulator.q,
+        accumulator.t, result);
+    if (!certified) {
+        result = stabilize_pi_from_qt(
+            fractional_digits, accumulator.q, accumulator.t,
+            checkpoint_path, checkpoint_saved);
+    }
+    if (std::getenv("SCALAR_PROFILE"))
+        std::cerr << "PROFILE stabilization-and-format="
+                  << std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - final_start).count()
+                  << " certified=" << (certified ? "yes" : "no") << '\n';
+    scalar::remove_checkpoint(checkpoint_path);
+    return result;
+}
+
+} // namespace
+
+std::string compute_pi_checkpointed(
+    std::size_t fractional_digits,
+    bool parallel,
+    unsigned parallel_depth,
+    const std::string& checkpoint_path,
+    std::size_t checkpoint_interval,
+    bool& resumed_from_checkpoint
+) {
+    return run_mix_algo_pipeline(
+        fractional_digits, parallel, parallel_depth, checkpoint_path,
+        checkpoint_interval, resumed_from_checkpoint,
+        scalar::CheckpointAlgorithm::Chudnovsky);
+}
+
+std::string compute_pi_agm_checkpointed(
+    std::size_t fractional_digits,
+    const std::string& checkpoint_path,
+    std::size_t checkpoint_interval,
+    bool& resumed_from_checkpoint
+) {
+    resumed_from_checkpoint = false;
+
+    constexpr std::size_t guard = 32;
+    if (fractional_digits > std::numeric_limits<std::size_t>::max()-guard)
+        throw std::length_error("requested pi precision is too large");
+    const std::size_t precision = fractional_digits + guard;
+
+    const FixedPoint one = FixedPoint::from_integer(BigInt(1), precision);
+    const FixedPoint two = FixedPoint::from_integer(BigInt(2), precision);
+    const FixedPoint four = FixedPoint::from_integer(BigInt(4), precision);
+
+    FixedPoint a = one;
+    FixedPoint b = (one / two).isqrt();
+    FixedPoint t = one / four;
+    FixedPoint weight = one;
+    std::uint64_t iteration = 0;
+
+    bool checkpoint_saved = false;
+
+    // Try to resume from checkpoint.
+    auto load_result = scalar::load_checkpoint(
+        checkpoint_path,
+        static_cast<std::int64_t>(scalar::CheckpointAlgorithm::Agm),
+        fractional_digits,
+        0,
+        static_cast<std::uint64_t>(guard)
+    );
+
+    if (load_result.found) {
+        if (!load_result.valid) {
+            throw std::runtime_error(
+                "checkpoint is invalid or corrupted: " + load_result.error);
+        }
+        if (!load_result.compatible) {
+            throw std::runtime_error(
+                "checkpoint is incompatible with requested computation: " +
+                load_result.error);
+        }
+        const auto& payload = load_result.payload;
+        a = FixedPoint(payload.a_raw, precision);
+        b = FixedPoint(payload.b_raw, precision);
+        t = FixedPoint(payload.t_raw, precision);
+        weight = FixedPoint(payload.weight_raw, precision);
+        iteration = payload.iteration;
+        resumed_from_checkpoint = true;
+        checkpoint_saved = true;
+    }
+
+    bool converged = false;
+    for (; iteration < 32; ++iteration) {
+        if (g_interrupted.load(std::memory_order_relaxed))
+            break;
+
+        const FixedPoint old_a = a;
+        a = (a + b) / two;
+        b = (old_a * b).isqrt();
+        const FixedPoint delta = old_a - a;
+        t = t - weight * delta * delta;
+        weight = weight * two;
+
+        if ((old_a.raw() - a.raw()).abs() <= BigInt(1)) {
+            converged = true;
+            break;
+        }
+
+        bool time_to_checkpoint = false;
+        if (checkpoint_interval > 0 &&
+            (iteration + 1) % checkpoint_interval == 0) {
+            time_to_checkpoint = true;
+        }
+
+        if (time_to_checkpoint || g_interrupted.load(std::memory_order_relaxed)) {
+            scalar::CheckpointHeader header{
+                scalar::CHECKPOINT_MAGIC,
+                scalar::CHECKPOINT_FORMAT_VERSION,
+                static_cast<std::uint32_t>(scalar::CheckpointAlgorithm::Agm),
+                static_cast<std::uint64_t>(fractional_digits),
+                static_cast<std::uint64_t>(guard),
+                0, // parallel not applicable to AGM
+                0  // round_nearest
+            };
+            scalar::CheckpointPayload payload;
+            payload.guard_digits = guard;
+            payload.iteration = iteration + 1;
+            payload.a_raw = a.raw();
+            payload.b_raw = b.raw();
+            payload.t_raw = t.raw();
+            payload.weight_raw = weight.raw();
+
+            if (!scalar::write_checkpoint(checkpoint_path, header, payload)) {
+                throw std::runtime_error("failed to write checkpoint");
+            }
+            checkpoint_saved = true;
+
+            if (g_interrupted.load(std::memory_order_relaxed)) {
+                throw std::runtime_error(
+                    "computation interrupted; checkpoint saved at " + checkpoint_path);
+            }
+        }
+    }
+
+    if (g_interrupted.load(std::memory_order_relaxed)) {
+        if (checkpoint_saved) {
+            throw std::runtime_error(
+                "computation interrupted; checkpoint saved at " + checkpoint_path);
+        }
+        throw std::runtime_error(
+            "computation interrupted before the first checkpoint; no checkpoint was saved");
+    }
+
+    if (!converged)
+        throw std::runtime_error("AGM pi iteration did not converge");
+
+    scalar::remove_checkpoint(checkpoint_path);
+
+    const FixedPoint pi = (a + b) * (a + b) / (four * t);
+    const BigInt scaled = pi.raw() / BigInt(10).pow(
+        static_cast<std::uint64_t>(guard));
+    return fixed_decimal(scaled, fractional_digits);
+}
+
+std::string compute_pi_master_checkpointed(
+    std::size_t fractional_digits,
+    bool parallel,
+    unsigned parallel_depth,
+    const std::string& checkpoint_path,
+    std::size_t checkpoint_interval,
+    bool& resumed_from_checkpoint
+) {
+    return run_mix_algo_pipeline(
+        fractional_digits, parallel, parallel_depth, checkpoint_path,
+        checkpoint_interval, resumed_from_checkpoint,
+        scalar::CheckpointAlgorithm::Master);
+}
+
+} // namespace scalar
+
+namespace scalar {
+
+bool checkpoint_interrupted() {
+    return g_interrupted.load(std::memory_order_relaxed);
+}
+
+void checkpoint_request_interruption() {
+    g_interrupted.store(true, std::memory_order_relaxed);
+}
+
+void checkpoint_clear_interruption() {
+    g_interrupted.store(false, std::memory_order_relaxed);
+}
+
+std::string round_pi_string(std::string value, std::size_t digits) {
+    return round_extra_digit(std::move(value), digits);
+}
+
+} // namespace scalar

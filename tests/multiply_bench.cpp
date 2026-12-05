@@ -195,7 +195,7 @@ int main() {
 
     const std::vector<std::size_t> sizes = {
         1, 2, 4, 8, 16, 32, 64, 96, 128, 256,
-        512, 1024, 2048, 4096, 8192
+        512, 1024, 2048, 4096, 8192, 16384, 32768
     };
 
     std::cout << "SCALAR_MULTIPLY_BENCH_V1\n";

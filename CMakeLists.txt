@@ -43,6 +43,11 @@ set(
     CACHE STRING "Toom-3 size window for four-worker products (0 disables)"
 )
 
+set(
+    SCALAR_FAST_DIVISION_THRESHOLD "65536"
+    CACHE STRING "Minimum divisor size in limbs for reciprocal division"
+)
+
 if(SCALAR_ENABLE_SANITIZERS)
     message(STATUS "Sanitizers enabled; forcing LTO off")
     set(SCALAR_ENABLE_LTO OFF)
@@ -81,6 +86,7 @@ add_library(scalar_core STATIC
     src/fixed_point.cpp
     src/ntt.cpp
     src/pi.cpp
+    src/checkpoint.cpp
 )
 scalar_apply_common_options(scalar_core)
 
@@ -90,6 +96,7 @@ target_compile_definitions(scalar_core PRIVATE
     BIGINT_TOOM_THRESHOLD=${SCALAR_TOOM_THRESHOLD}
     BIGINT_NTT_THRESHOLD=${SCALAR_NTT_THRESHOLD}
     BIGINT_PARALLEL_MULTIPLY_THRESHOLD=${SCALAR_PARALLEL_MULTIPLY_THRESHOLD}
+    BIGINT_FAST_DIVISION_THRESHOLD=${SCALAR_FAST_DIVISION_THRESHOLD}
 )
 
 target_include_directories(scalar_core PUBLIC
@@ -153,6 +160,11 @@ if(SCALAR_BUILD_TESTS)
     target_link_libraries(math-tests PRIVATE scalar_core)
     add_test(NAME MathAndPiTests COMMAND math-tests)
 
+    add_executable(checkpoint-tests tests/checkpoint_tests.cpp)
+    scalar_apply_common_options(checkpoint-tests)
+    target_link_libraries(checkpoint-tests PRIVATE scalar_core)
+    add_test(NAME CheckpointAndResume COMMAND checkpoint-tests)
+
     add_executable(ntt-tests tests/ntt_tests.cpp src/bigint.cpp src/ntt.cpp)
     scalar_apply_common_options(ntt-tests)
     target_compile_definitions(ntt-tests PRIVATE
@@ -201,6 +213,16 @@ if(SCALAR_BUILD_TESTS)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_pi_reference.py
                 --self-test
         )
+
+        add_test(
+            NAME CheckpointCli
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/checkpoint_cli_tests.py
+                $<TARGET_FILE:scalar>
+        )
+        set_tests_properties(CheckpointCli PROPERTIES
+            TIMEOUT 120
+        )
     else()
         message(STATUS "Python 3 not found; Python verification tests disabled")
     endif()
@@ -234,6 +256,7 @@ if(SCALAR_BUILD_BENCHMARKS)
         BIGINT_UNBALANCED_FACTOR=${SCALAR_UNBALANCED_FACTOR}
         BIGINT_TOOM_THRESHOLD=${SCALAR_TOOM_THRESHOLD}
         BIGINT_NTT_THRESHOLD=${SCALAR_NTT_THRESHOLD}
+        BIGINT_FAST_DIVISION_THRESHOLD=${SCALAR_FAST_DIVISION_THRESHOLD}
         BIGINT_FORCE_SCHOOLBOOK=1
     )
 
@@ -259,6 +282,7 @@ if(SCALAR_BUILD_BENCHMARKS)
         BIGINT_UNBALANCED_FACTOR=${SCALAR_UNBALANCED_FACTOR}
         BIGINT_TOOM_THRESHOLD=${SCALAR_TOOM_THRESHOLD}
         BIGINT_NTT_THRESHOLD=${SCALAR_NTT_THRESHOLD}
+        BIGINT_FAST_DIVISION_THRESHOLD=${SCALAR_FAST_DIVISION_THRESHOLD}
         BIGINT_ENABLE_MUL_STATS=1
     )
 

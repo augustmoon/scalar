@@ -98,6 +98,7 @@ implementation:
 ./build/scalar pi --digits 1000 --progress --output pi.txt
 ./build/scalar pi --digits 10000 --parallel --progress
 ./build/scalar pi --algorithm agm --digits 1000
+./build/scalar pi --algorithm master --digits 1000 --parallel
 ./build/scalar pi --digits 10 --round
 ./build/scalar verify-pi pi-reference.txt --digits 1000
 ```
@@ -107,6 +108,13 @@ default; `--round` rounds to nearest with ties away from zero. `verify-pi`
 compares the requested prefix against a local
 reference file. Chudnovsky uses binary splitting by default; Gauss–Legendre
 AGM is available as an independent cross-check.
+
+`--algorithm master` selects the automatic Chudnovsky pipeline: binary
+splitting combines the series efficiently, and BigInt dispatch chooses
+schoolbook, Karatsuba, Toom-3, or (when enabled and benchmarked) NTT
+multiplication according to operand size. It accepts `--parallel`/`--thread`
+for the Chudnovsky split and does not run the slower sequential AGM verifier.
+Use `--algorithm agm` explicitly when you want the independent AGM comparison.
 
 Performance experiments currently examine:
 
