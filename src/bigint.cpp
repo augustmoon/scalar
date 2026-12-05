@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -41,6 +42,9 @@ constexpr std::size_t DECIMAL_CHUNK_DIGITS = 9;
 #ifndef BIGINT_PARALLEL_MULTIPLY_THRESHOLD
 #define BIGINT_PARALLEL_MULTIPLY_THRESHOLD 8192
 #endif
+#ifndef BIGINT_FAST_DIVISION_THRESHOLD
+#define BIGINT_FAST_DIVISION_THRESHOLD 65536
+#endif
 
 constexpr std::size_t KARATSUBA_THRESHOLD =
     static_cast<std::size_t>(BIGINT_KARATSUBA_THRESHOLD);
@@ -56,6 +60,8 @@ constexpr std::size_t NTT_THRESHOLD =
 
 constexpr std::size_t PARALLEL_MULTIPLY_THRESHOLD =
     static_cast<std::size_t>(BIGINT_PARALLEL_MULTIPLY_THRESHOLD);
+constexpr std::size_t FAST_DIVISION_THRESHOLD =
+    static_cast<std::size_t>(BIGINT_FAST_DIVISION_THRESHOLD);
 
 #ifdef BIGINT_ENABLE_MUL_STATS
 BigIntMulStats g_mul_stats;
@@ -694,6 +700,78 @@ std::vector<BigInt::Limb> multiply_magnitude(
 // Division
 // ---------------------------------------------------------------------------
 
+// Fast reciprocal division for large, similarly-sized operands.  Knuth's
+// algorithm is excellent for small divisors, but quadratic for the huge
+// divisions used by integer square root and final Chudnovsky scaling.
+bool divide_magnitude_reciprocal(
+    const std::vector<BigInt::Limb>& dividend,
+    const std::vector<BigInt::Limb>& divisor,
+    std::vector<BigInt::Limb>& quotient_limbs,
+    std::vector<BigInt::Limb>& remainder_limbs
+) {
+    const BigInt a = BigInt::from_limbs(dividend);
+    const BigInt b = BigInt::from_limbs(divisor);
+    const std::size_t a_bits = a.bit_length();
+    const std::size_t b_bits = b.bit_length();
+    constexpr std::size_t seed_bits = 4096;
+    if (a_bits <= b_bits || b_bits < seed_bits ||
+        a_bits > std::numeric_limits<std::size_t>::max() - seed_bits - 2)
+        return false;
+
+    // Need quotient precision plus a few safety bits. With this choice,
+    // flooring the reciprocal can make the quotient at most one too small.
+    const std::size_t scale_bits = a_bits + 2;
+    const std::size_t quotient_bits = scale_bits - b_bits;
+    if (quotient_bits > std::numeric_limits<std::size_t>::max() - seed_bits)
+        return false;
+
+    const BigInt top = b >> (b_bits - seed_bits);
+
+    // Seed about 4096 correct bits from the leading limbs; Newton iteration
+    // approximately doubles the number of correct bits on every pass.
+    BigInt reciprocal =
+        (BigInt(1) << (quotient_bits + seed_bits)) / top;
+    const BigInt scale = BigInt(1) << scale_bits;
+    const BigInt twice_scale = scale << 1;
+
+    for (std::size_t known_bits = seed_bits; known_bits < scale_bits;) {
+        const BigInt error = twice_scale - b * reciprocal;
+        if (error.is_negative())
+            return false;
+        BigInt next = (reciprocal * error) >> scale_bits;
+        if (next == reciprocal)
+            break;
+        reciprocal = std::move(next);
+        if (known_bits > scale_bits / 2)
+            known_bits = scale_bits;
+        else
+            known_bits *= 2;
+    }
+
+    BigInt quotient = (a * reciprocal) >> scale_bits;
+    BigInt remainder = a - quotient * b;
+
+    // Correct the fixed-point reciprocal's final rounding. Normally this is
+    // zero or one adjustment; retain a small bound and fall back safely if
+    // the approximation ever falls outside that proven neighborhood.
+    for (unsigned correction = 0; correction < 3; ++correction) {
+        if (remainder.is_negative()) {
+            quotient -= BigInt(1);
+            remainder += b;
+            continue;
+        }
+        if (remainder >= b) {
+            quotient += BigInt(1);
+            remainder -= b;
+            continue;
+        }
+        quotient_limbs = quotient.magnitude_limbs();
+        remainder_limbs = remainder.magnitude_limbs();
+        return true;
+    }
+    return false;
+}
+
 std::pair<std::vector<BigInt::Limb>, std::vector<BigInt::Limb>>
 divide_magnitude(
     const std::vector<BigInt::Limb>& dividend,
@@ -732,6 +810,16 @@ divide_magnitude(
             rest.push_back(static_cast<Limb>(remainder));
 
         return {std::move(quotient), std::move(rest)};
+    }
+
+    if (divisor.size() >= FAST_DIVISION_THRESHOLD &&
+        dividend.size() >= divisor.size() &&
+        dividend.size() - divisor.size() >= divisor.size() / 2) {
+        std::vector<Limb> quotient;
+        std::vector<Limb> remainder;
+        if (divide_magnitude_reciprocal(
+                dividend, divisor, quotient, remainder))
+            return {std::move(quotient), std::move(remainder)};
     }
 
     // Knuth Algorithm D.
@@ -1594,8 +1682,45 @@ BigInt BigInt::isqrt() const {
     if (is_zero())
         return BigInt{};
 
-    // Start at a power of two >= sqrt(value).
-    BigInt estimate = BigInt(1) << ((bit_length() + 1) / 2);
+    const std::size_t bits = bit_length();
+    BigInt estimate;
+    if (bits > 65537) {
+        // Compute a high-precision seed from the leading 65536 bits. The
+        // omitted suffix is less than one unit at that scale, so adding two
+        // to the truncated root makes the shifted seed an upper bound.
+        constexpr std::size_t seed_bits = 65536;
+        std::size_t dropped = bits - seed_bits;
+        if (dropped & 1U)
+            --dropped;
+        const BigInt leading = *this >> dropped;
+        estimate = (leading.isqrt() + BigInt(2)) << (dropped / 2);
+    } else if (bits >= 126) {
+        // For medium values, a long-double seed from 126 leading bits gives
+        // substantially more initial precision than a power-of-two seed.
+        const std::size_t dropped = bits - 126;
+        const BigInt top = *this >> dropped;
+        long double mantissa = 0;
+        const auto& limbs = top.magnitude_limbs();
+        for (std::size_t i = limbs.size(); i-- > 0;)
+            mantissa = std::ldexp(mantissa, 32) + limbs[i];
+        if (dropped & 1U)
+            mantissa *= 2.0L;
+        const auto root_seed =
+            static_cast<std::uint64_t>(std::sqrt(mantissa)) + 4;
+        estimate = BigInt(root_seed) << (dropped / 2);
+    } else if (bits >= 64) {
+        const std::size_t dropped = bits - 64;
+        const std::uint64_t top = (*this >> dropped).to_uint64();
+        long double mantissa = static_cast<long double>(top);
+        if (dropped & 1U)
+            mantissa *= 2.0L;
+        const auto root_seed =
+            static_cast<std::uint64_t>(std::sqrt(mantissa)) + 2;
+        estimate = BigInt(root_seed) << (dropped / 2);
+    } else {
+        // Retain the simple exact seed for small values.
+        estimate = BigInt(1) << ((bits + 1) / 2);
+    }
 
     while (true) {
         BigInt next = (estimate + (*this / estimate)) >> 1;
