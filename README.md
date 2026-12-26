@@ -1,7 +1,5 @@
 # [scalar]
 
-<p align="center"><img src="assets/readme.svg" alt="readme" width="300"></p>
-
 <p align="center"><img src="assets/wordmark.svg" alt="scalar" width="177"></p>
 
 Scalar computes pi to millions of decimal digits in about a second,
