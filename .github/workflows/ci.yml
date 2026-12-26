@@ -7,29 +7,35 @@ on:
 
 jobs:
   check:
-    name: fmt, clippy, tests
+    name: fmt, clippy, tests (all backends)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install GMP headers (rug backend)
+        run: sudo apt-get update && sudo apt-get install -y libgmp-dev
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Check formatting (wasm crate)
         run: cargo fmt --manifest-path wasm/Cargo.toml --check
-      - name: Clippy (num-bigint + malachite)
-        run: cargo clippy --all-targets --features malachite -- -D warnings
-      - name: Tests (num-bigint + malachite)
-        run: cargo test --release --features malachite
+      - name: Clippy (all backends, locked)
+        run: cargo clippy --locked --all-targets --features rug,malachite -- -D warnings
+      - name: Clippy (malachite-only feature set)
+        run: cargo clippy --locked --all-targets --no-default-features --features malachite -- -D warnings
+      - name: Tests (all backends, locked)
+        run: cargo test --locked --release --features rug,malachite
 
   wasm:
-    name: wasm build
+    name: wasm build + Node smoke test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: cargo check (wasm32)
-        run: cargo check --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown
+      - name: Build demo (wasm/build.sh, SIMD flags, locked)
+        run: ./wasm/build.sh
+      - name: Node smoke test (1k + 100k digits vs fixtures)
+        run: node wasm/smoke.mjs

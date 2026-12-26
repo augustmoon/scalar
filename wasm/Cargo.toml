@@ -3,7 +3,8 @@ name = "scalar-wasm"
 version = "0.2.0"
 edition = "2021"
 description = "WebAssembly build of Scalar pi (malachite backend, no C toolchain)"
-license = "MIT OR Apache-2.0"
+license = "MIT"
+rust-version = "1.73"
 
 [lib]
 crate-type = ["cdylib"]

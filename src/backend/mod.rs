@@ -30,7 +30,15 @@ pub trait BigIntBackend {
     /// and `Sync` so a combine's four multiplications can share its
     /// operands across pool workers (all three backend integer types
     /// are `Sync`: concurrent reads never mutate the source).
-    type Int: Clone + Send + Sync;
+    type Int: Clone + Send + Sync + Ord;
+
+    /// Whether this backend's native `sqrt` is slow enough at large
+    /// sizes that the generic precision-doubling Newton sqrt
+    /// ([`sqrt_newton`](Self::sqrt_newton), mul/div/shift only) beats
+    /// it. True for num-bigint (no FFT-class multiplication behind its
+    /// sqrt); false for malachite/rug, whose native sqrt is already
+    /// Newton/FFT. Measured in `bench/RESULTS.md`.
+    const USE_NEWTON_SQRT: bool = false;
 
     /// Short backend name for CLI/bench output (`"rug"`, `"malachite"`, ...).
     fn name() -> &'static str;
@@ -56,6 +64,13 @@ pub trait BigIntBackend {
     fn add_assign(a: &mut Self::Int, b: &Self::Int) {
         *a = Self::add(a, b);
     }
+    /// In-place `a += 1` / `a -= 1` (sqrt adjustment steps).
+    fn add_assign_one(a: &mut Self::Int) {
+        Self::add_assign(a, &Self::one());
+    }
+    fn sub_assign_one(a: &mut Self::Int) {
+        *a = Self::sub(a, &Self::one());
+    }
     /// In-place `a *= m` for a single-limb multiplier. The bottom of
     /// the binary-splitting tree multiplies by many such small factors
     /// (the leaf factors `(6k-5)`, `(2k-1)`, …); a per-limb loop avoids
@@ -66,8 +81,131 @@ pub trait BigIntBackend {
     }
 
     fn is_zero(a: &Self::Int) -> bool;
+    /// Number of significant bits of the magnitude (0 for zero).
+    fn bit_len(a: &Self::Int) -> usize;
+    /// Three-way comparison (backends must be `Ord`).
+    fn cmp(a: &Self::Int, b: &Self::Int) -> std::cmp::Ordering {
+        a.cmp(b)
+    }
+    /// `2^n` by squaring. Building block for the default shifts.
+    fn pow2(n: usize) -> Self::Int {
+        let mut result = Self::one();
+        let mut base = Self::from_u64(2);
+        let mut e = n;
+        while e > 0 {
+            if e & 1 == 1 {
+                Self::mul_assign(&mut result, &base);
+            }
+            e >>= 1;
+            if e > 0 {
+                let squared = Self::mul(&base, &base);
+                base = squared;
+            }
+        }
+        result
+    }
+    /// `a * 2^n`. Sign-correct for all `a`.
+    fn shl_bits(a: &Self::Int, n: usize) -> Self::Int {
+        if n == 0 {
+            a.clone()
+        } else {
+            Self::mul(a, &Self::pow2(n))
+        }
+    }
+    /// `a / 2^n` (floor for the non-negative values the algorithms
+    /// here shift). Negative-input rounding (floor vs truncating)
+    /// is backend-defined; no caller here shifts negatives.
+    fn shr_bits(a: &Self::Int, n: usize) -> Self::Int {
+        if n == 0 {
+            a.clone()
+        } else {
+            Self::div(a, &Self::pow2(n))
+        }
+    }
+    /// Exact decimal parse (the inverse of `to_decimal_string`).
+    /// The default folds digit by digit — O(n^2) limbs, used only as
+    /// a correctness fallback; every real backend overrides it with
+    /// its native subquadratic parser. Used by checkpoint loading.
+    fn from_decimal_str(s: &str) -> Result<Self::Int, String> {
+        let (neg, digits) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s.strip_prefix('+').unwrap_or(s)),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid decimal integer: {s:?}"));
+        }
+        let mut acc = Self::zero();
+        for b in digits.bytes() {
+            Self::mul_u64_inplace(&mut acc, 10);
+            Self::add_assign(&mut acc, &Self::from_u64((b - b'0') as u64));
+        }
+        Ok(if neg { Self::neg(&acc) } else { acc })
+    }
     /// Floor of the square root. `a` must be non-negative.
     fn sqrt(a: &Self::Int) -> Self::Int;
+    /// Precision-doubling Newton (Heron) square root using only
+    /// `sqrt` on shrinking inputs plus mul/div/shift refinements:
+    /// compute the root of the top half (recursively), scale it up,
+    /// then two Heron steps `y <- (y + a/y)/2` at full size square
+    /// the relative error (already ≪1 ulp when the seed carries half
+    /// the bits), and a final O(n) adjustment fixes the last ulp
+    /// with `(y±1)^2 = y^2 ± 2y + 1` instead of fresh squares.
+    /// This is the v1 C++ reciprocal-Newton idea (commits
+    /// `c3125e3`/`d26847a` in the pre-rewrite history) ported onto
+    /// trait ops; it exists for backends whose native sqrt is the
+    /// bottleneck (see [`USE_NEWTON_SQRT`](Self::USE_NEWTON_SQRT)).
+    fn sqrt_newton(a: &Self::Int) -> Self::Int {
+        fn adjust<B: BigIntBackend + ?Sized>(mut y: B::Int, x: &B::Int) -> B::Int {
+            let mut sq = B::mul(&y, &y);
+            loop {
+                match B::cmp(&sq, x) {
+                    std::cmp::Ordering::Greater => {
+                        // (y-1)^2 = y^2 - 2y + 1; was computed with old y.
+                        let mut two_y = y.clone();
+                        B::mul_u64_inplace(&mut two_y, 2);
+                        let mut delta = two_y;
+                        B::sub_assign_one(&mut delta);
+                        sq = B::sub(&sq, &delta);
+                        B::sub_assign_one(&mut y);
+                    }
+                    std::cmp::Ordering::Less => {
+                        // (y+1)^2 = y^2 + 2y + 1.
+                        let mut two_y1 = y.clone();
+                        B::mul_u64_inplace(&mut two_y1, 2);
+                        B::add_assign_one(&mut two_y1);
+                        let next_sq = B::add(&sq, &two_y1);
+                        if B::cmp(&next_sq, x) == std::cmp::Ordering::Greater {
+                            break;
+                        }
+                        sq = next_sq;
+                        B::add_assign_one(&mut y);
+                    }
+                    std::cmp::Ordering::Equal => break,
+                }
+            }
+            y
+        }
+        fn rec<B: BigIntBackend + ?Sized>(x: &B::Int) -> B::Int {
+            let n = B::bit_len(x);
+            if n <= 16384 {
+                return B::sqrt(x);
+            }
+            let shift = (n / 2) & !1usize;
+            let xs = B::shr_bits(x, shift);
+            let ys = rec::<B>(&xs);
+            let mut y = B::shl_bits(&ys, shift / 2);
+            for _ in 0..2 {
+                let q = B::div(x, &y);
+                let sum = B::add(&y, &q);
+                y = B::shr_bits(&sum, 1);
+            }
+            adjust::<B>(y, x)
+        }
+        if Self::is_zero(a) {
+            return Self::zero();
+        }
+        rec::<Self>(a)
+    }
     /// Truncating (toward zero) division, `b != 0`.
     fn div(a: &Self::Int, b: &Self::Int) -> Self::Int;
     /// Truncating division and remainder in a single division pass:
@@ -86,6 +224,16 @@ pub trait BigIntBackend {
     fn pow10(n: usize) -> Self::Int;
     /// Exact decimal string; no separators.
     fn to_decimal_string(a: &Self::Int) -> String;
+}
+
+/// Square root via the backend's native `sqrt`, or the generic
+/// Newton sqrt where the backend opts in (`USE_NEWTON_SQRT`).
+pub fn sqrt_fast<B: BigIntBackend>(a: &B::Int) -> B::Int {
+    if B::USE_NEWTON_SQRT {
+        B::sqrt_newton(a)
+    } else {
+        B::sqrt(a)
+    }
 }
 
 /// Names of every backend compiled into this build, in preference order
@@ -188,23 +336,80 @@ mod tests {
         let mut neg_acc = B::neg(&B::from_u64(999));
         B::mul_u64_inplace(&mut neg_acc, 123);
         assert_eq!(B::to_decimal_string(&neg_acc), "-122877");
+
+        // bit_len / pow2 / shifts / cmp.
+        assert_eq!(B::bit_len(&B::zero()), 0);
+        assert_eq!(B::bit_len(&B::one()), 1);
+        assert_eq!(B::bit_len(&B::from_u64(8)), 4);
+        assert_eq!(B::to_decimal_string(&B::pow2(64)), "18446744073709551616");
+        let shifted = B::shl_bits(&B::from_u64(3), 100);
+        assert_eq!(B::bit_len(&shifted), 102);
+        assert_eq!(
+            B::cmp(&B::shr_bits(&shifted, 100), &B::from_u64(3)),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            B::cmp(&B::from_u64(2), &B::from_u64(3)),
+            std::cmp::Ordering::Less
+        );
+
+        // Decimal parse round-trips (checkpoint loading path).
+        let big_neg = B::neg(&B::add(&B::pow10(5000), &B::from_u64(987654321)));
+        let parsed = B::from_decimal_str(&B::to_decimal_string(&big_neg)).unwrap();
+        assert_eq!(B::cmp(&parsed, &big_neg), std::cmp::Ordering::Equal);
+        assert!(B::from_decimal_str("12x3").is_err());
+        assert!(B::from_decimal_str("").is_err());
+
+        // Generic Newton sqrt agrees with the native floor sqrt,
+        // including sizes above the recursion threshold (16384 bits)
+        // so the precision-doubling path actually runs.
+        for v in [
+            B::zero(),
+            B::one(),
+            B::from_u64(2),
+            B::add(&B::pow10(18), &B::one()),
+            B::sub(&B::pow10(6000), &B::one()),
+            B::add(&B::pow10(20000), &B::from_u64(12345)),
+            B::sub(&B::pow10(20000), &B::one()),
+        ] {
+            assert_eq!(
+                B::to_decimal_string(&B::sqrt_newton(&v)),
+                B::to_decimal_string(&B::sqrt(&v)),
+                "sqrt_newton mismatch"
+            );
+        }
+        let root_base = B::add(&B::pow10(10000), &B::from_u64(7));
+        let square = B::mul(&root_base, &root_base);
+        assert_eq!(
+            B::to_decimal_string(&B::sqrt_newton(&square)),
+            B::to_decimal_string(&root_base)
+        );
+        let square_minus = B::sub(&square, &B::one());
+        assert_eq!(
+            B::to_decimal_string(&B::sqrt_newton(&square_minus)),
+            B::to_decimal_string(&B::sub(&root_base, &B::one()))
+        );
     }
 
+    // Gated on the feature itself (not just the body): an ungated
+    // wrapper passes vacuously in builds without that backend,
+    // which once made `contract_rug ... ok` appear in a
+    // num-bigint-only test run.
+    #[cfg(feature = "num-bigint")]
     #[test]
     fn contract_num_bigint() {
-        #[cfg(feature = "num-bigint")]
         contract::<num_bigint_backend::NumBigIntBackend>();
     }
 
+    #[cfg(feature = "rug")]
     #[test]
     fn contract_rug() {
-        #[cfg(feature = "rug")]
         contract::<rug_backend::RugBackend>();
     }
 
+    #[cfg(feature = "malachite")]
     #[test]
     fn contract_malachite() {
-        #[cfg(feature = "malachite")]
         contract::<malachite_backend::MalachiteBackend>();
     }
 

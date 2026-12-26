@@ -21,6 +21,11 @@ pub struct NumBigIntBackend;
 
 impl BigIntBackend for NumBigIntBackend {
     type Int = NBig;
+    // num-bigint's sqrt dominates its 1M-digit runtime (no FFT-class
+    // multiplication behind it); the generic precision-doubling
+    // Newton sqrt measured ~4x faster at 1M digits
+    // (see bench/RESULTS.md, 2026-12-26 entry).
+    const USE_NEWTON_SQRT: bool = true;
 
     fn name() -> &'static str {
         "num-bigint"
@@ -58,6 +63,24 @@ impl BigIntBackend for NumBigIntBackend {
     fn add_assign(a: &mut Self::Int, b: &Self::Int) {
         *a += b;
     }
+    fn add_assign_one(a: &mut Self::Int) {
+        *a += NBig::one();
+    }
+    fn sub_assign_one(a: &mut Self::Int) {
+        *a -= NBig::one();
+    }
+    fn bit_len(a: &Self::Int) -> usize {
+        a.bits() as usize
+    }
+    fn shl_bits(a: &Self::Int, n: usize) -> Self::Int {
+        a << n
+    }
+    fn shr_bits(a: &Self::Int, n: usize) -> Self::Int {
+        a >> n
+    }
+    fn from_decimal_str(s: &str) -> Result<Self::Int, String> {
+        NBig::parse_bytes(s.as_bytes(), 10).ok_or_else(|| format!("invalid decimal integer: {s:?}"))
+    }
     fn mul_u64_inplace(a: &mut Self::Int, m: u64) {
         *a *= m;
     }
@@ -92,7 +115,8 @@ impl BigIntBackend for NumBigIntBackend {
         if magnitude.is_zero() {
             return "0".to_string();
         }
-        let body = magnitude_to_decimal(&magnitude);
+        let mut cache = std::collections::HashMap::new();
+        let body = magnitude_to_decimal(&magnitude, &mut cache);
         if sign == Sign::Minus {
             format!("-{body}")
         } else {
@@ -105,7 +129,10 @@ impl BigIntBackend for NumBigIntBackend {
 /// cheaper than the recursion overhead; above it, divide-and-conquer wins.
 const DC_THRESHOLD_DIGITS: usize = 4096;
 
-fn magnitude_to_decimal(n: &BigUint) -> String {
+fn magnitude_to_decimal(
+    n: &BigUint,
+    cache: &mut std::collections::HashMap<usize, BigUint>,
+) -> String {
     // Estimate decimal digits from the bit length: digits ~= bits * log10(2).
     let bits = n.bits();
     let est_digits = (bits as f64 * std::f64::consts::LOG10_2) as usize + 1;
@@ -113,11 +140,17 @@ fn magnitude_to_decimal(n: &BigUint) -> String {
         return n.to_string();
     }
     let half = est_digits / 2;
-    let divisor = BigUint::from(10u32).pow(half as u32);
-    // One divmod pass, not separate `/` and `%` divisions.
+    // One divmod pass, not separate `/` and `%` divisions. The power
+    // of ten is cached: recursion nodes at the same depth all divide
+    // by the same 10^half, and recomputing it via `pow` at every node
+    // was a measurable slice of single-threaded conversion time.
+    let divisor = cache
+        .entry(half)
+        .or_insert_with(|| BigUint::from(10u32).pow(half as u32))
+        .clone();
     let (quotient, remainder) = n.div_rem(&divisor);
-    let mut out = magnitude_to_decimal(&quotient);
-    let right = magnitude_to_decimal(&remainder);
+    let mut out = magnitude_to_decimal(&quotient, cache);
+    let right = magnitude_to_decimal(&remainder, cache);
     // The right half represents exactly `half` decimal digits.
     if right.len() < half {
         out.push_str(&"0".repeat(half - right.len()));

@@ -3,7 +3,9 @@ name = "scalar_pi"
 version = "0.2.0"
 edition = "2021"
 description = "Fast, correct pi digits: Chudnovsky + binary splitting on a swappable bigint backend"
-license = "MIT OR Apache-2.0"
+license = "MIT"
+repository = "https://github.com/augustmoon/scalar"
+rust-version = "1.73"
 default-run = "scalar"
 # Note: optional `rug` (GMP) and `malachite` backends carry their own LGPL
 # terms; see README "Backends and licences" before shipping a static binary
@@ -37,6 +39,11 @@ malachite-bigint = { version = "0.15", optional = true }
 # always runs the sequential paths.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = "1"
+# SHA-256 for the CLI's `--sha256` / `verify` modes.
+sha2 = "0.10"
+# SIGINT/SIGTERM handling for checkpointed runs (Unix only).
+[target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
+libc = "0.2"
 
 [[bin]]
 name = "scalar"

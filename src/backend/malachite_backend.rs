@@ -57,6 +57,25 @@ impl BigIntBackend for MalachiteBackend {
     fn add_assign(a: &mut Self::Int, b: &Self::Int) {
         *a += b;
     }
+    fn add_assign_one(a: &mut Self::Int) {
+        *a += BigInt::one();
+    }
+    fn sub_assign_one(a: &mut Self::Int) {
+        *a -= BigInt::one();
+    }
+    fn bit_len(a: &Self::Int) -> usize {
+        a.bits() as usize
+    }
+    fn shl_bits(a: &Self::Int, n: usize) -> Self::Int {
+        a << n
+    }
+    fn shr_bits(a: &Self::Int, n: usize) -> Self::Int {
+        a >> n
+    }
+    fn from_decimal_str(s: &str) -> Result<Self::Int, String> {
+        use std::str::FromStr;
+        BigInt::from_str(s).map_err(|e| e.to_string())
+    }
     fn mul_u64_inplace(a: &mut Self::Int, m: u64) {
         *a *= m;
     }

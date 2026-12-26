@@ -311,3 +311,109 @@ The phase that did *not* move is sqrt+divide (its serial
 multiply/divide tail, ~40 ms at 1M and ~500–650 ms at 10M): it is now
 roughly a third of the 8-thread total at 1M, behind decimal
 conversion, and the next frontier if it is ever attacked.
+
+## 2026-12-26T23:29:42+05:30 — commit 14ebbdb (+ uncommitted working-tree changes)
+
+- CPU: Intel(R) Core(TM) i3-10100 CPU @ 3.60GHz
+- OS: Arch Linux (x86_64), kernel 7.3.9-arch1-1
+- Threads: see the per-row column (bench --threads, default 1 here unless forwarded)
+- Features: rug,malachite,num-bigint (whatever is compiled in; unavailable backends are skipped)
+
+| digits | backend | threads | median total (ms) | binary splitting (ms) | sqrt+divide (ms) | decimal conversion (ms) | verified |
+|---:|---|---:|---:|---:|---:|---:|:---:|
+| 1000 | malachite | 1 | 0 | 0 | 0 | 0 | yes |
+| 1000 | rug | 1 | 0 | 0 | 0 | 0 | yes |
+| 1000 | num-bigint | 1 | 0 | 0 | 0 | 0 | yes |
+| 10000 | malachite | 1 | 1 | 0 | 0 | 0 | yes |
+| 10000 | rug | 1 | 1 | 0 | 0 | 0 | yes |
+| 10000 | num-bigint | 1 | 3 | 0 | 1 | 0 | yes |
+| 100000 | malachite | 1 | 29 | 16 | 7 | 5 | yes |
+| 100000 | rug | 1 | 32 | 19 | 7 | 4 | yes |
+| 100000 | num-bigint | 1 | 102 | 34 | 56 | 10 | yes |
+| 1000000 | malachite | 1 | 497 | 309 | 101 | 85 | yes |
+| 1000000 | rug | 1 | 643 | 396 | 143 | 100 | yes |
+| 1000000 | num-bigint | 1 | 3361 | 1176 | 1791 | 336 | yes |
+
+## 2026-12-26 — post-mid-work batch: robustness, Newton sqrt, M5 product layer
+
+Same CPU as above (i3-10100; the box now runs Arch Linux —
+`run.sh` records OS per entry). Frequency-scaling variance is
+large this session (the same 1M/4t malachite binary ranged
+247–298 ms across repeat-5 medians within the hour), so
+before/after claims below use interleaved runs or repeat-5 medians
+and are labelled with their spread. `cargo test --release
+--features rug,malachite` (25 lib + 9 e2e tests), clippy `-D
+warnings` (all-backends and malachite-only), and `cargo fmt
+--check` all pass; the wasm build (`--locked`, SIMD flags) passes
+the new Node smoke test in CI (`wasm/smoke.mjs`: 100k digits PASS
+in 622–855 ms under bun/deno locally).
+
+1. **Thread-count clamp.** `--threads 9999` previously spent
+   18,670 ms wall spawning rayon workers for a 25 ms computation
+   (phases summed to 25 ms; pool build was in no phase).
+   `clamp_threads` now clamps every entry point to
+   `[1, available_parallelism]`; `--json` reports the effective
+   count. Bench `--threads 0` / `--repeat 0` / missing flag values
+   are usage errors (exit 2) instead of panics (regression-tested
+   in `tests/cli_e2e.rs`).
+2. **Broken pipe.** `scalar 1M | head -c 30` panicked
+   (`failed printing to stdout`). All output now goes through a
+   locked `write_all`; EPIPE exits 0. Regression-tested.
+3. **Generic Newton sqrt for num-bigint** (trait
+   `sqrt_newton`, precision-doubling: backend sqrt at half bits
+   recursively, scale up, two Heron steps, O(n) ±1 adjustment via
+   `(y±1)^2 = y^2 ± 2y + 1`). Isolated prototype at 1M-digit
+   sqrt input: backend sqrt 4,361 ms → 1,038 ms (the
+   non-recursive half-only variant measured 2,276 ms).
+   End-to-end num-bigint 1M/1t (repeat-5): **3,361 ms**
+   (bs 1,176 / sqrt+divide 1,791 / decimal 336) vs the Dec 9
+   entry's 5,561 ms (989 / 4,021 / 550). malachite/rug keep their
+   native sqrt (`USE_NEWTON_SQRT` is num-bigint-only opt-in);
+   contract tests pin `sqrt_newton == sqrt` on every backend,
+   including >16,384-bit inputs that exercise the recursion.
+   The other half of that phase delta is the num-bigint decimal
+   adapter caching `10^half` across recursion nodes instead of
+   recomputing it via `pow` at every node.
+4. **Four-way combine fan-out** in `combine_par` (nested joins:
+   the four top-level multiplies no longer run as two sequential
+   pairs). Interleaved A/B, 1M malachite/4t, repeat-5 medians:
+   4-way 278/278/287 ms vs 2-way 279/284/298 ms — small and
+   consistent, kept. `pow10_cached` now hands out `Arc`s instead
+   of cloning megabyte integers per decimal node. Other magic
+   numbers (`par_grain` clamp, combine threshold 2048, decimal
+   8192/4096, `LEAF_BLOCK` 32) were left unchanged this round —
+   no sweep claims are made for them.
+5. **Product layer (M5)**: `--output FILE` (atomic tmp+rename),
+   `--digits-only`, `--round` (reuses the guard digit), `--sha256`
+   (fixture-checksum comparable), `verify <digits> --reference
+   FILE` (exit 0/1), `--progress`, `--checkpoint-path` +
+   `--resume` + `--chunks` (chunked binary splitting; each chunk
+   `(P,Q,T)` is appended as a decimal record with an FNV-1a
+   integrity field and fsynced before the next starts; SIGINT/
+   SIGTERM set a flag polled between chunks and exit 3 with the
+   checkpoint intact; loaded chunks are skipped on resume;
+   corrupt/mismatched checkpoints are refused), and `--algorithm
+   agm` (Gauss–Legendre, algorithmically independent of the
+   Chudnovsky fixtures, matches them at 1k/10k in tests).
+   WASM page: Cancel button (terminates the worker), stale-reply
+   run ids, `crypto.subtle` failure no longer strands Copy,
+   text-node chunk reveal instead of quadratic `textContent +=`,
+   worker validates the module (SIMD) and does not cache a
+   rejected load forever.
+6. **CI**: rug now installs `libgmp-dev` and is clippy+tested;
+   malachite-only feature set is clippy-checked separately; wasm
+   job runs the full `build.sh` + Node smoke test, not just
+   `cargo check`. Building with no backend feature is now a
+   `compile_error!` instead of vacuously-green tests, and the
+   per-backend contract tests are feature-gated so they cannot
+   pass with empty bodies (the old default test run reported
+   `contract_rug ... ok` in a num-bigint-only build).
+
+Latest same-session spot numbers (repeat-5 medians, this box):
+1M malachite/4t 247 ms, rug/4t 293 ms, num-bigint/4t 2,155 ms;
+1M malachite/8t 279 ms (4t ≈ 8t on this hyperthreaded i3, as
+before). The sqrt+divide tail is still ~25% of the 4-thread
+total at 1M for the fast backends; reciprocal/truncated division
+for malachite/rug was *not* attempted — their divisions are
+already FFT-class, and the remaining mul+div floor is small
+next to the variance.

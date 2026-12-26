@@ -1,4 +1,6 @@
-# Reference digits (fixtures)
+# /fixtures/
+
+<p align="center"><img src="../assets/readme.svg" alt="readme" width="300"></p>
 
 Independent reference values for pi, generated **once** by
 `generate_reference.py` — a small, standalone Python implementation of
@@ -47,3 +49,18 @@ Correctness rules from the spec that use these fixtures:
 - Every backend must produce identical output on every fixture
   (`cargo test`, and `--ignored` for 100k/1M).
 - A failing correctness test blocks all optimization work.
+
+## Who consumes these files
+
+- `src/chudnovsky/` tests: `pi_1000.txt` via `include_str!`;
+  10k/100k/1M read by path (`fixtures/pi_<N>.txt`, cwd = repo
+  root under cargo test).
+- `bench/bench.rs`: gate at the same sizes (refuses to print
+  timings on disagreement); sizes without a fixture fall back
+  to cross-backend agreement and are labelled `baseline`.
+- `src/cli/`: `verify` mode defaults its reference path to
+  `fixtures/pi_<digits>.txt`; `--sha256` output compares
+  against `checksums.sha256`.
+- `wasm/smoke.mjs`: 1k/100k verification of the built module.
+- `generate_reference.py` / `check_external.py`: provenance
+  tooling above. Never edit `pi_*.txt` by hand — regenerate.

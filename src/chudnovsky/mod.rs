@@ -45,6 +45,8 @@
 //! `(digits + guard) / 14.1816...` plus a small margin, so the first
 //! omitted term is below the guard precision.
 
+pub mod agm;
+
 use crate::backend::BigIntBackend;
 use std::time::{Duration, Instant};
 
@@ -313,9 +315,14 @@ where
     if _pool.is_some() && range_terms >= 2048 {
         let (p_l, q_l, t_l) = left;
         let (p_r, q_r, t_r) = right;
+        // Four-way fan-out (trees of joins): at the top levels these
+        // are the largest multiplies in the whole computation and the
+        // previous two-way pairing ran them as two sequential pairs.
+        // Interleaved A/B at 1M/4t (2026-12-26): medians 278-287ms
+        // (4-way) vs 279-298ms (2-way) — a small, consistent edge.
         let ((p, q), (t1, t2)) = rayon::join(
-            || (B::mul(&p_l, &p_r), B::mul(&q_l, &q_r)),
-            || (B::mul(&t_l, &q_r), B::mul(&p_l, &t_r)),
+            || rayon::join(|| B::mul(&p_l, &p_r), || B::mul(&q_l, &q_r)),
+            || rayon::join(|| B::mul(&t_l, &q_r), || B::mul(&p_l, &t_r)),
         );
         let mut t = t1;
         B::add_assign(&mut t, &t2);
@@ -372,17 +379,21 @@ const DECIMAL_PAR_THRESHOLD: usize = 8192;
 /// Divide-and-conquer leaves convert natively at or below this size.
 const DECIMAL_LEAF_DIGITS: usize = 4096;
 
-type Pow10Cache<B> =
-    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, <B as BigIntBackend>::Int>>>;
+type Pow10Cache<B> = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<usize, std::sync::Arc<<B as BigIntBackend>::Int>>>,
+>;
 
-fn pow10_cached<B: BigIntBackend>(cache: &Pow10Cache<B>, digits: usize) -> B::Int
+/// Cached `10^digits` behind an `Arc`, so a cache hit is a refcount
+/// bump instead of cloning a potentially megabyte-sized integer at
+/// every divide-and-conquer node.
+fn pow10_cached<B: BigIntBackend>(cache: &Pow10Cache<B>, digits: usize) -> std::sync::Arc<B::Int>
 where
     B::Int: Clone + Send,
 {
     if let Some(p) = cache.lock().unwrap().get(&digits) {
         return p.clone();
     }
-    let p = B::pow10(digits);
+    let p = std::sync::Arc::new(B::pow10(digits));
     cache.lock().unwrap().insert(digits, p.clone());
     p
 }
@@ -471,6 +482,18 @@ fn binary_splitting<B: BigIntBackend>(terms: u64, threads: usize, pool: Option<&
 where
     B::Int: Send,
 {
+    binary_splitting_range::<B>(0, terms, threads, pool)
+}
+
+fn binary_splitting_range<B: BigIntBackend>(
+    l: u64,
+    r: u64,
+    threads: usize,
+    pool: Option<&Pool>,
+) -> Split<B>
+where
+    B::Int: Send,
+{
     // Small jobs and single-threaded runs take the plain recursive
     // path; scheduling overhead would dominate otherwise. The wasm32
     // target has no pool, so it always takes this path too.
@@ -479,15 +502,237 @@ where
     } else {
         threads
     };
-    if threads <= 1 || terms < 1024 || pool.is_none() {
-        return bs::<B>(0, terms);
+    if threads <= 1 || r - l < 1024 || pool.is_none() {
+        return bs::<B>(l, r);
     }
-    let grain = par_grain(terms, threads);
+    let grain = par_grain(r - l, threads);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(pool) = pool {
-        return pool.install(|| bs_par::<B>(0, terms, grain, Some(pool)));
+        return pool.install(|| bs_par::<B>(l, r, grain, Some(pool)));
     }
-    bs_par::<B>(0, terms, grain, pool)
+    bs_par::<B>(l, r, grain, pool)
+}
+
+/// Options for checkpointed / progress-reporting computation.
+/// `chunks == 0` selects the default (64 chunks).
+#[derive(Debug, Clone)]
+pub struct CheckpointOptions {
+    pub path: std::path::PathBuf,
+    pub chunks: usize,
+    pub resume: bool,
+}
+
+impl CheckpointOptions {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            chunks: 0,
+            resume: false,
+        }
+    }
+}
+
+/// Set by the SIGINT/SIGTERM handler installed from the CLI when
+/// checkpointing is requested; polled between chunks. Without a
+/// handler it simply stays false.
+pub static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Install SIGINT/SIGTERM handlers that set [`INTERRUPTED`] instead
+/// of killing the process, so a checkpointed run can save its
+/// current chunk boundary and exit cleanly. No-op on wasm32 (there
+/// is no signal delivery to a worker) and if called twice.
+pub fn install_interruption_handlers() {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    {
+        extern "C" fn on_signal(_sig: libc::c_int) {
+            INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        unsafe {
+            libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        }
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    {}
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+/// Balanced pairwise reduction of chunk results: recursively halve
+/// the slice (under `rayon::join` when a pool is present) and
+/// `combine` the halves, so the largest multiplies stay balanced
+/// instead of accumulating into one growing operand.
+fn combine_all<B: BigIntBackend>(parts: Vec<Split<B>>, pool: Option<&Pool>) -> Split<B>
+where
+    B::Int: Send,
+{
+    fn rec<B: BigIntBackend>(mut parts: Vec<Split<B>>, pool: Option<&Pool>) -> Split<B>
+    where
+        B::Int: Send,
+    {
+        if parts.len() == 1 {
+            return parts.pop().unwrap();
+        }
+        let mid = parts.len() / 2;
+        let right = parts.split_off(mid);
+        #[cfg(not(target_arch = "wasm32"))]
+        if pool.is_some() && parts.len() + right.len() > 2 {
+            let (left, right) = rayon::join(|| rec::<B>(parts, pool), || rec::<B>(right, pool));
+            return combine::<B>(left, right);
+        }
+        let _ = pool;
+        let left = rec::<B>(parts, pool);
+        let right = rec::<B>(right, pool);
+        combine::<B>(left, right)
+    }
+    rec::<B>(parts, pool)
+}
+
+/// Binary splitting over `[0, terms)` in `chunks` slices, optionally
+/// persisting each finished slice to a checkpoint file (decimal
+/// `(P, Q, T)` records with an FNV-1a integrity field, resumed by
+/// skipping slices already on disk) and reporting progress as the
+/// completed fraction. Returns `Err("interrupted")` when a signal
+/// handler has set [`INTERRUPTED`] between chunks — with a
+/// checkpoint file in place, a later `resume` run continues where
+/// this one stopped. The checkpoint file is deleted on success.
+/// This path trades the fine-grained work-stealing tree for chunk
+/// granularity, so it is used only when checkpointing or progress
+/// reporting is requested; the default paths are untouched.
+#[allow(clippy::too_many_arguments)]
+fn binary_splitting_chunked<B: BigIntBackend>(
+    terms: u64,
+    threads: usize,
+    pool: Option<&Pool>,
+    chunk_count: usize,
+    checkpoint: Option<&CheckpointOptions>,
+    on_progress: Option<&(dyn Fn(f64) + Sync)>,
+) -> Result<Split<B>, String>
+where
+    B::Int: Send,
+{
+    use std::io::Write;
+    let chunk_count = if chunk_count == 0 { 64 } else { chunk_count } as u64;
+    let chunk_terms = terms.div_ceil(chunk_count).max(1);
+    let mut ranges = Vec::new();
+    let mut l = 0u64;
+    while l < terms {
+        let r = (l + chunk_terms).min(terms);
+        ranges.push((l, r));
+        l = r;
+    }
+    let header = format!(
+        "scalar-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
+        B::name()
+    );
+    // Load any resumable state.
+    let mut loaded: std::collections::HashMap<(u64, u64), Split<B>> =
+        std::collections::HashMap::new();
+    let mut ckpt_file: Option<std::fs::File> = None;
+    if let Some(opts) = checkpoint {
+        let existing = if opts.resume {
+            std::fs::read_to_string(&opts.path).ok()
+        } else {
+            None
+        };
+        match existing {
+            Some(text) => {
+                let mut lines = text.lines();
+                match lines.next() {
+                    Some(h) if h == header => {}
+                    other => {
+                        return Err(format!(
+                            "checkpoint {} does not match this run (expected header {header:?}, found {:?}); refusing to resume",
+                            opts.path.display(),
+                            other
+                        ));
+                    }
+                }
+                for line in lines {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    // Record layout: C <l> <r> <fnv64hex> <P> <Q> <T>
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    if f.len() != 7 || f[0] != "C" {
+                        return Err("corrupt checkpoint record".to_string());
+                    }
+                    let rl: u64 = f[1].parse::<u64>().map_err(|e| e.to_string())?;
+                    let rr: u64 = f[2].parse::<u64>().map_err(|e| e.to_string())?;
+                    let joined = format!("{} {} {} {} {}", f[1], f[2], f[4], f[5], f[6]);
+                    let expected = format!("{:016x}", fnv1a64(joined.as_bytes()));
+                    if f[3] != expected {
+                        return Err(format!(
+                            "checkpoint record for [{rl}, {rr}) failed its integrity check"
+                        ));
+                    }
+                    let p = B::from_decimal_str(f[4])?;
+                    let q = B::from_decimal_str(f[5])?;
+                    let t = B::from_decimal_str(f[6])?;
+                    loaded.insert((rl, rr), (p, q, t));
+                }
+                ckpt_file = Some(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&opts.path)
+                        .map_err(|e| {
+                            format!("cannot open checkpoint {}: {e}", opts.path.display())
+                        })?,
+                );
+            }
+            None => {
+                let mut file = std::fs::File::create(&opts.path).map_err(|e| {
+                    format!("cannot create checkpoint {}: {e}", opts.path.display())
+                })?;
+                writeln!(file, "{header}").map_err(|e| e.to_string())?;
+                file.sync_data().map_err(|e| e.to_string())?;
+                ckpt_file = Some(file);
+            }
+        }
+    }
+    let mut parts: Vec<Split<B>> = Vec::with_capacity(ranges.len());
+    for (idx, &(cl, cr)) in ranges.iter().enumerate() {
+        if let Some(split) = loaded.remove(&(cl, cr)) {
+            parts.push(split);
+        } else {
+            if interrupted() {
+                return Err("interrupted".to_string());
+            }
+            let split = binary_splitting_range::<B>(cl, cr, threads, pool);
+            if let Some(file) = ckpt_file.as_mut() {
+                let (p, q, t) = &split;
+                let ps = B::to_decimal_string(p);
+                let qs = B::to_decimal_string(q);
+                let ts = B::to_decimal_string(t);
+                let joined = format!("{cl} {cr} {ps} {qs} {ts}");
+                let hash = fnv1a64(joined.as_bytes());
+                writeln!(file, "C {cl} {cr} {hash:016x} {ps} {qs} {ts}")
+                    .map_err(|e| format!("checkpoint write failed: {e}"))?;
+                file.flush().map_err(|e| e.to_string())?;
+                file.sync_data().map_err(|e| e.to_string())?;
+            }
+            parts.push(split);
+        }
+        if let Some(cb) = on_progress {
+            cb((idx + 1) as f64 / ranges.len() as f64);
+        }
+    }
+    let root = combine_all::<B>(parts, pool);
+    if let Some(opts) = checkpoint {
+        let _ = std::fs::remove_file(&opts.path);
+    }
+    Ok(root)
 }
 
 /// `426880 * floor(sqrt(10005) * 10^total)`, the constant factor in
@@ -499,7 +744,7 @@ fn scaled_factor<B: BigIntBackend>(total: usize) -> B::Int {
     let scale = B::pow10(total);
     let mut scaled = B::mul(&scale, &scale);
     B::mul_u64_inplace(&mut scaled, 10005);
-    let mut factor = B::sqrt(&scaled);
+    let mut factor = crate::backend::sqrt_fast::<B>(&scaled);
     B::mul_u64_inplace(&mut factor, 426880);
     factor
 }
@@ -516,13 +761,51 @@ where
     compute_pi_timed::<B>(digits, 1).0
 }
 
+/// Clamp a requested worker count to `[1, available_parallelism]`.
+/// An unbounded request (e.g. `--threads 9999`) previously made
+/// rayon spawn that many threads — measured at 18.7 s of pure pool
+/// construction for a 25 ms computation — so every entry point
+/// routes through here.
+pub fn clamp_threads(threads: usize) -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    threads.clamp(1, logical)
+}
+
 /// Like [`compute_pi`], with up to `threads` workers and phase timings.
 pub fn compute_pi_timed<B: BigIntBackend>(digits: usize, threads: usize) -> (String, Timings)
 where
     B::Int: Send,
 {
+    compute_pi_timed_ex::<B>(digits, threads, None, None)
+        .expect("uncheckpointed computation cannot be interrupted")
+}
+
+/// [`compute_pi_timed`] with optional checkpointing and progress.
+/// When `checkpoint` is set (or a progress callback is given,
+/// which selects the same chunked schedule), binary splitting runs
+/// in chunks: each finished chunk is appended to the checkpoint
+/// file before the next starts, `resume` skips chunks already
+/// there, and a signal-handler interruption between chunks returns
+/// `Err("interrupted")` with the checkpoint intact on disk.
+/// `on_progress` receives the completed fraction after each chunk.
+pub fn compute_pi_timed_ex<B: BigIntBackend>(
+    digits: usize,
+    threads: usize,
+    checkpoint: Option<&CheckpointOptions>,
+    on_progress: Option<&(dyn Fn(f64) + Sync)>,
+) -> Result<(String, Timings), String>
+where
+    B::Int: Send,
+{
+    let threads = clamp_threads(threads);
     if digits == 0 {
-        return ("3".to_string(), Timings::default());
+        if let Some(cb) = on_progress {
+            cb(1.0);
+        }
+        return Ok(("3".to_string(), Timings::default()));
     }
     let mut timings = Timings::default();
     let terms = term_count(digits);
@@ -561,7 +844,9 @@ where
     #[cfg(target_arch = "wasm32")]
     let pool: Option<Pool> = None;
 
-    let run = |timings: &mut Timings| -> String {
+    let use_chunked = checkpoint.is_some() || on_progress.is_some();
+    let chunk_count = checkpoint.map(|c| c.chunks).unwrap_or(128);
+    let run = |timings: &mut Timings| -> Result<String, String> {
         std::thread::scope(|scope| {
             let factor_handle = if overlap {
                 Some(scope.spawn(|| scaled_factor::<B>(total)))
@@ -570,8 +855,20 @@ where
             };
 
             let t0 = start_timer();
-            let (_p, q, t) = binary_splitting::<B>(terms, bs_threads, pool.as_ref());
+            let bs_result = if use_chunked {
+                binary_splitting_chunked::<B>(
+                    terms,
+                    bs_threads,
+                    pool.as_ref(),
+                    chunk_count,
+                    checkpoint,
+                    on_progress,
+                )
+            } else {
+                Ok(binary_splitting::<B>(terms, bs_threads, pool.as_ref()))
+            };
             timings.binary_splitting = timer_elapsed(t0);
+            let (_p, q, t) = bs_result?;
 
             // Critical path after binary splitting: wait for the sqrt worker
             // (if it is still running), then do the final multiply/divide.
@@ -593,7 +890,7 @@ where
             // digits, which is exactly what the parallel converter needs.
             let s = decimal_string_parallel::<B>(pi_digits, digits + 1, pool.as_ref());
             timings.decimal_conversion = timer_elapsed(t2);
-            s
+            Ok(s)
         })
     };
 
@@ -608,6 +905,7 @@ where
     };
     #[cfg(target_arch = "wasm32")]
     let s = run(&mut timings);
+    let s = s?;
 
     // pi_scaled has exactly digits+1 decimal digits for digits >= 1, but
     // pad defensively so the length contract can never be violated.
@@ -616,14 +914,13 @@ where
     } else {
         s
     };
-    debug_assert_eq!(s.len(), digits + 1);
-    (s, timings)
+    assert_eq!(s.len(), digits + 1, "internal error: pi digit length");
+    Ok((s, timings))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BigIntBackend;
 
     /// The first 1,000 decimal digits of pi (plus the leading `3`),
     /// hardcoded as a fixture (see fixtures/README.md in the repo root
@@ -790,6 +1087,92 @@ mod tests {
             assert_eq!(seq, par8);
             assert_eq!(par4, fixture(100000)[..50001].to_string());
         }
+    }
+
+    #[cfg(all(feature = "num-bigint", not(target_arch = "wasm32")))]
+    #[test]
+    fn checkpoint_resume_skips_completed_chunks() {
+        use crate::backend::num_bigint_backend::NumBigIntBackend as B;
+        use std::io::Write;
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("scalar-ckpt-test-{}.txt", std::process::id()));
+        let digits = 10000usize;
+        let terms = term_count(digits);
+        let chunks = 8u64;
+        let chunk_terms = terms.div_ceil(chunks);
+        // Pre-write a checkpoint holding only the first chunk, as an
+        // interrupted run would have left it.
+        let (p, q, t) = bs::<B>(0, chunk_terms);
+        let (ps, qs, ts) = (
+            B::to_decimal_string(&p),
+            B::to_decimal_string(&q),
+            B::to_decimal_string(&t),
+        );
+        let joined = format!("0 {chunk_terms} {ps} {qs} {ts}");
+        let hash = fnv1a64(joined.as_bytes());
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            writeln!(
+                f,
+                "scalar-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
+                B::name()
+            )
+            .unwrap();
+            writeln!(f, "C 0 {chunk_terms} {hash:016x} {ps} {qs} {ts}").unwrap();
+        }
+        let opts = CheckpointOptions {
+            path: path.clone(),
+            chunks: chunks as usize,
+            resume: true,
+        };
+        let (s, _) = compute_pi_timed_ex::<B>(digits, 2, Some(&opts), None).unwrap();
+        assert_eq!(s, fixture(digits));
+        assert!(!path.exists(), "checkpoint removed after success");
+    }
+
+    #[cfg(all(feature = "num-bigint", not(target_arch = "wasm32")))]
+    #[test]
+    fn checkpoint_corrupt_record_is_rejected() {
+        use crate::backend::num_bigint_backend::NumBigIntBackend as B;
+        use std::io::Write;
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("scalar-ckpt-corrupt-{}.txt", std::process::id()));
+        let digits = 10000usize;
+        let terms = term_count(digits);
+        let chunk_terms = terms.div_ceil(8);
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            writeln!(
+                f,
+                "scalar-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
+                B::name()
+            )
+            .unwrap();
+            writeln!(f, "C 0 {chunk_terms} 0000000000000000 1 1 1").unwrap();
+        }
+        let opts = CheckpointOptions {
+            path: path.clone(),
+            chunks: 8,
+            resume: true,
+        };
+        let err = compute_pi_timed_ex::<B>(digits, 1, Some(&opts), None).unwrap_err();
+        assert!(err.contains("integrity"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(all(feature = "num-bigint", not(target_arch = "wasm32")))]
+    fn progress_callback_is_monotonic_and_completes() {
+        use crate::backend::num_bigint_backend::NumBigIntBackend as B;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let cb = move |frac: f64| seen2.lock().unwrap().push(frac);
+        let (s, _) = compute_pi_timed_ex::<B>(10000, 2, None, Some(&cb)).unwrap();
+        assert_eq!(s, fixture(10000));
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert_eq!(*seen.last().unwrap(), 1.0);
     }
 
     /// Heavy correctness gate: 100k digits against the Python fixture.

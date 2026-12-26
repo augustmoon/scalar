@@ -11,8 +11,11 @@
 //!
 //! A failing verification exits non-zero and blocks the table, per the
 //! spec's correctness rules. Results are recorded in bench/RESULTS.md.
+//! Argument errors (missing values, `--repeat 0`, `--threads 0`) are
+//! usage errors (exit 2), never panics.
 
-use scalar_pi::cli::compute;
+use scalar_pi::cli::{compute, take_flag_value};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 fn median(mut v: Vec<Duration>) -> Duration {
@@ -38,6 +41,23 @@ fn usage() -> &'static str {
     "usage: bench [--digits 1000,10000,...] [--backends rug,malachite,num-bigint] [--threads N] [--repeat N]"
 }
 
+/// One table line to locked stdout; a broken pipe (`| head`)
+/// exits 0 quietly instead of panicking mid-table.
+fn out_line(out: &mut impl Write, line: &str) {
+    if let Err(e) = writeln!(out, "{line}") {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("bench: writing stdout: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn usage_error(msg: &str) -> ! {
+    eprintln!("{msg}\n{}", usage());
+    std::process::exit(2);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut sizes: Vec<usize> = vec![1000, 10000, 100000, 1000000];
@@ -52,43 +72,73 @@ fn main() {
     // smoke number.
     let mut repeat: usize = 5;
 
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
     let mut i = 1usize;
     while i < args.len() {
+        let token = args[i].clone();
+        let flag = match token.find('=') {
+            Some(eq) if token.starts_with("--") => &token[..eq],
+            _ => token.as_str(),
+        };
         let parse_list = |v: &str| -> Vec<String> { v.split(',').map(str::to_string).collect() };
-        match args[i].as_str() {
+        match flag {
             "--help" | "-h" => {
-                println!("{}", usage());
+                out_line(&mut out, usage());
                 return;
             }
             "--digits" => {
-                i += 1;
-                sizes = parse_list(&args[i])
+                let v = match take_flag_value(&args, &mut i, &token, "--digits") {
+                    Ok(v) => v,
+                    Err(e) => usage_error(&e),
+                };
+                sizes = parse_list(&v)
                     .iter()
-                    .map(|s| s.parse().expect("--digits values must be numbers"))
+                    .map(|s| {
+                        s.parse()
+                            .unwrap_or_else(|_| usage_error("--digits values must be numbers"))
+                    })
                     .collect();
             }
             "--backends" => {
-                i += 1;
-                backends = parse_list(&args[i]);
+                let v = match take_flag_value(&args, &mut i, &token, "--backends") {
+                    Ok(v) => v,
+                    Err(e) => usage_error(&e),
+                };
+                backends = parse_list(&v);
             }
             "--threads" => {
-                i += 1;
-                threads = args[i].parse().expect("--threads must be a number");
+                let v = match take_flag_value(&args, &mut i, &token, "--threads") {
+                    Ok(v) => v,
+                    Err(e) => usage_error(&e),
+                };
+                threads = v
+                    .parse()
+                    .unwrap_or_else(|_| usage_error("--threads must be a number"));
+                if threads == 0 {
+                    usage_error("--threads must be >= 1");
+                }
             }
             "--repeat" => {
-                i += 1;
-                repeat = args[i].parse().expect("--repeat must be a number");
+                let v = match take_flag_value(&args, &mut i, &token, "--repeat") {
+                    Ok(v) => v,
+                    Err(e) => usage_error(&e),
+                };
+                repeat = v
+                    .parse()
+                    .unwrap_or_else(|_| usage_error("--repeat must be a number"));
+                if repeat == 0 {
+                    usage_error("--repeat must be >= 1");
+                }
             }
-            other => {
-                eprintln!("unknown argument {other}\n{}", usage());
-                std::process::exit(2);
-            }
+            other => usage_error(&format!("unknown argument {other}")),
         }
         i += 1;
     }
+    let threads = scalar_pi::chudnovsky::clamp_threads(threads);
 
-    println!("| digits | backend | threads | median total (ms) | binary splitting (ms) | sqrt+divide (ms) | decimal conversion (ms) | verified |");
-    println!("|---:|---|---:|---:|---:|---:|---:|:---:|");
+    out_line(&mut out, "| digits | backend | threads | median total (ms) | binary splitting (ms) | sqrt+divide (ms) | decimal conversion (ms) | verified |");
+    out_line(&mut out, "|---:|---|---:|---:|---:|---:|---:|:---:|");
 
     let mut all_ok = true;
     for &digits in &sizes {
@@ -123,7 +173,7 @@ fn main() {
             if unavailable {
                 continue;
             }
-            let result = result.unwrap();
+            let result = result.expect("repeat >= 1 checked above");
             // With a fixture, every backend is checked against independent
             // digits. Without one, the first backend becomes the baseline
             // and the rest are checked against it; the baseline row itself
@@ -138,20 +188,23 @@ fn main() {
             if verified == Some(false) {
                 all_ok = false;
             }
-            println!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} |",
-                digits,
-                backend,
-                threads,
-                median(totals).as_millis(),
-                median(bs_v).as_millis(),
-                median(sd_v).as_millis(),
-                median(dc_v).as_millis(),
-                match verified {
-                    Some(true) => "yes",
-                    Some(false) => "NO",
-                    None => "baseline",
-                },
+            out_line(
+                &mut out,
+                &format!(
+                    "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                    digits,
+                    backend,
+                    threads,
+                    median(totals).as_millis(),
+                    median(bs_v).as_millis(),
+                    median(sd_v).as_millis(),
+                    median(dc_v).as_millis(),
+                    match verified {
+                        Some(true) => "yes",
+                        Some(false) => "NO",
+                        None => "baseline",
+                    },
+                ),
             );
         }
     }

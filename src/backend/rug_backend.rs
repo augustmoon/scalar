@@ -56,6 +56,18 @@ impl BigIntBackend for RugBackend {
     fn add_assign(a: &mut Self::Int, b: &Self::Int) {
         *a += b;
     }
+    fn add_assign_one(a: &mut Self::Int) {
+        *a += 1;
+    }
+    fn sub_assign_one(a: &mut Self::Int) {
+        *a -= 1;
+    }
+    fn bit_len(a: &Self::Int) -> usize {
+        a.significant_bits() as usize
+    }
+    fn from_decimal_str(s: &str) -> Result<Self::Int, String> {
+        Integer::from_str_radix(s, 10).map_err(|e| e.to_string())
+    }
     fn mul_u64_inplace(a: &mut Self::Int, m: u64) {
         *a *= m;
     }
