@@ -7,9 +7,14 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 
-# Fail loudly (not via `|| true`) if the target cannot be installed:
-# the old masking turned a missing target into a cryptic cargo error.
-rustup target add wasm32-unknown-unknown
+# Install the target loudly when rustup is available (the old
+# `|| true` masking turned a missing target into a cryptic cargo
+# error). CI installs the toolchain (incl. this target) via
+# dtolnay/rust-toolchain, where `rustup` may not be on PATH —
+# there the cargo build below still fails loudly if it's missing.
+if command -v rustup >/dev/null 2>&1; then
+  rustup target add wasm32-unknown-unknown
+fi
 # SIMD128 (auto-vectorised limb/FFT loops; malachite's AVX2 kernels are
 # x86-only, so this is the Wasm counterpart) and bulk-memory
 # (memory.copy/fill for the large limb-array moves in FFT scratch).

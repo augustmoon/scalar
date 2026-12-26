@@ -10,12 +10,19 @@ jobs:
     name: fmt, clippy, tests (all backends)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # fetch-depth: 0 + checkout v5: checkout@v4's shallow fetch by
+      # SHA failed on this repo ("couldn't find remote ref <sha>")
+      # on every run since 2026-12-11, killing both jobs at the
+      # checkout step before anything ran. Full-history fetch
+      # sidesteps the SHA-fetch path entirely (repo is ~1 MB).
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - name: Install GMP headers (rug backend)
-        run: sudo apt-get update && sudo apt-get install -y libgmp-dev
+        run: sudo apt-get update && sudo apt-get install -y libgmp-dev libmpfr-dev m4
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Check formatting (wasm crate)
@@ -31,11 +38,16 @@ jobs:
     name: wasm build + Node smoke test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - name: Build demo (wasm/build.sh, SIMD flags, locked)
         run: ./wasm/build.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Node smoke test (1k + 100k digits vs fixtures)
         run: node wasm/smoke.mjs
