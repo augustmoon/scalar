@@ -1,6 +1,11 @@
 # /wasm/src/
 
-<p align="center"><img src="../../assets/readme.svg" alt="readme" width="300"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme-white.svg">
+    <img src="../../assets/readme.svg" alt="readme" width="300">
+  </picture>
+</p>
 
 One file, `lib.rs`: a hand-rolled ABI (no wasm-bindgen) exporting
 two C functions over the malachite-backed `compute_pi_timed`.

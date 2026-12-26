@@ -1,6 +1,11 @@
 # `src/cli/` — the `scalar` binary
 
-<p align="center"><img src="../../assets/readme.svg" alt="readme" width="300"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme-white.svg">
+    <img src="../../assets/readme.svg" alt="readme" width="300">
+  </picture>
+</p>
 
 Hand-rolled argument parsing (no clap — deliberately, to keep the
 dependency surface at the backends + rayon/sha2/libc) in a pure,

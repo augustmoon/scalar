@@ -1,6 +1,11 @@
 # [scalar]
 
-<p align="center"><img src="assets/wordmark.svg" alt="scalar" width="177"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-white.svg">
+    <img src="assets/wordmark.svg" alt="scalar" width="177">
+  </picture>
+</p>
 
 Scalar computes pi to millions of decimal digits in about a second,
 using the Chudnovsky series with binary splitting on top of a proven

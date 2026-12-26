@@ -1,6 +1,11 @@
 # /src/chudnovsky/
 
-<p align="center"><img src="../../assets/readme.svg" alt="readme" width="300"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme-white.svg">
+    <img src="../../assets/readme.svg" alt="readme" width="300">
+  </picture>
+</p>
 
 Pi via the Chudnovsky series with binary splitting, written once
 against the [`BigIntBackend`](../backend/README.md) trait. The module

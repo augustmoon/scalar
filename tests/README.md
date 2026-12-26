@@ -1,5 +1,10 @@
 # /tests/
-<p align="center"><img src="../assets/readme.svg" alt="readme" width="300"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../assets/readme-white.svg">
+    <img src="../assets/readme.svg" alt="readme" width="300">
+  </picture>
+</p>
 
 `cli_e2e.rs` drives the compiled `scalar` and `bench` binaries
 (via Cargo's `CARGO_BIN_EXE_*` env vars) the way a user would:
