@@ -18,6 +18,15 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+        env:
+          # This repo uses the SHA-256 object format
+          # (extensions.objectformat=sha256). Without this,
+          # checkout's `git init` creates a SHA-1 repo and the
+          # fetch dies with "mismatched algorithms: client
+          # sha1; server sha256" (seen 2026-12-27, run
+          # 51990665527 — after the v5/full-depth change, so
+          # the hash mismatch, not fetch depth, is the cause).
+          GIT_DEFAULT_HASH: sha256
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -41,6 +50,15 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+        env:
+          # This repo uses the SHA-256 object format
+          # (extensions.objectformat=sha256). Without this,
+          # checkout's `git init` creates a SHA-1 repo and the
+          # fetch dies with "mismatched algorithms: client
+          # sha1; server sha256" (seen 2026-12-27, run
+          # 51990665527 — after the v5/full-depth change, so
+          # the hash mismatch, not fetch depth, is the cause).
+          GIT_DEFAULT_HASH: sha256
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
