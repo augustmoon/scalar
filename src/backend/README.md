@@ -1,12 +1,5 @@
 # /src/backend/
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../../assets/readme-white.svg">
-    <img src="../../assets/readme.svg" alt="readme" width="300">
-  </picture>
-</p>
-
 The algorithm in `../chudnovsky/` is written once against the
 `BigIntBackend` trait in `mod.rs`; each adapter is a sibling file.
 Swapping the library never touches the algorithm — that is the

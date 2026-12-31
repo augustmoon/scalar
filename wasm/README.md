@@ -1,12 +1,5 @@
 # /wasm/
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../assets/readme-white.svg">
-    <img src="../assets/readme.svg" alt="readme" width="300">
-  </picture>
-</p>
-
 A tiny page that computes pi in the browser: pick a digit count,
 watch the live timer while a Web Worker runs the WASM build,
 then the digits appear with a SHA-256 you can check against

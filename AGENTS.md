@@ -1,12 +1,5 @@
 # AGENTS.md
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/agents-white.svg">
-    <img src="assets/agents.svg" alt="agents" width="300">
-  </picture>
-</p>
-
 Scalar computes pi to millions of digits (Chudnovsky + binary
 splitting) on a swappable bigint backend. Documentation lives
 next to the code: every code folder has a README — start there

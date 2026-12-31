@@ -1,12 +1,5 @@
 # /bench/
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../assets/readme-white.svg">
-    <img src="../assets/readme.svg" alt="readme" width="300">
-  </picture>
-</p>
-
 `bench.rs` runs the *same* Chudnovsky code on every compiled-in
 backend at each requested digit count, verifies all backends
 (and the independent Python fixture, when present) agree

@@ -1,12 +1,5 @@
 # /src/
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../assets/readme-white.svg">
-    <img src="../assets/readme.svg" alt="readme" width="300">
-  </picture>
-</p>
-
 The `scalar_pi` library + `scalar` binary. Two entry files and
 three modules; each module folder has its own README with the
 details — this file is the map.

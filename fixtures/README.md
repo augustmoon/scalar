@@ -1,12 +1,5 @@
 # /fixtures/
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../assets/readme-white.svg">
-    <img src="../assets/readme.svg" alt="readme" width="300">
-  </picture>
-</p>
-
 Independent reference values for pi, generated **once** by
 `generate_reference.py` — a small, standalone Python implementation of
 Chudnovsky binary splitting using Python's built-in big integers. It
