@@ -1,15 +1,7 @@
-//! malachite adapter (LGPL-3.0, pure Rust).
-//!
-//! Uses `malachite-bigint`, malachite's num-bigint-compatible `BigInt`:
-//! same operator surface as num-bigint, but multiplication uses
-//! malachite's fast algorithms (including FFT for large operands).
-//! Pure Rust makes this the candidate backend for the WebAssembly
-//! build, where rug/GMP is not an option.
-//!
-//! Decimal conversion uses the backend's native conversion for
-//! single-threaded/small inputs; the multi-threaded divide-and-conquer
-//! converter in `chudnovsky` (built on this adapter's `divmod`) handles
-//! the large parallel case, where native conversion was the serial tail.
+//! malachite adapter (LGPL-3.0, pure Rust): num-bigint-compatible
+//! API with fast (FFT) multiplication; the wasm candidate, since it
+//! needs no C toolchain. Large parallel decimal conversion lives in
+//! `chudnovsky`, built on this adapter's `divmod`.
 
 use super::BigIntBackend;
 use malachite_bigint::BigInt;

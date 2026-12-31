@@ -1,15 +1,7 @@
-//! rug adapter (LGPL-3.0, GMP bindings).
-//!
-//! GMP provides FFT multiplication and subquadratic base conversion.
-//! (In this repo's measurements malachite is nevertheless faster at
-//! 1M–100M digits — see `bench/RESULTS.md` — so the CLI default prefers
-//! malachite when both are compiled in.) It needs a C toolchain to
-//! build: either system GMP headers
-//! (`gmp-devel` / `libgmp-dev`) or `m4` + `gcc` so the bundled GMP
-//! source in `gmp-mpfr-sys` can be compiled. See README "Building".
-//!
-//! rug arithmetic on references is lazy (`&a * &b` yields an
-//! incomplete-computation value), so every op ends in `.complete()`.
+//! rug adapter (LGPL-3.0, GMP): FFT multiplication and fast base
+//! conversion. Needs a C toolchain (system GMP headers or m4+gcc
+//! for the bundled GMP). Ops end in `.complete()` — rug arithmetic
+//! on references is lazy.
 
 use super::BigIntBackend;
 use rug::ops::Pow;

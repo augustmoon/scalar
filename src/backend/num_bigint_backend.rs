@@ -1,16 +1,6 @@
-//! num-bigint adapter (MIT/Apache-2.0, pure Rust).
-//!
-//! This is the baseline backend: correct and dependency-free, but
-//! num-bigint has no FFT multiplication, so it is expected to lose at
-//! large digit counts. See `bench/RESULTS.md` for measured numbers.
-//!
-//! Its native decimal conversion is quadratic (repeated chunk
-//! division), which dominates at 1M digits, so [`BigIntBackend::to_decimal_string`]
-//! is overridden with a divide-and-conquer conversion: split the
-//! magnitude at half its decimal digits, convert each half recursively,
-//! and zero-pad the right half. Cost is a handful of large divisions
-//! (the same class of operation binary splitting already pays for),
-//! instead of O(n^2) small divisions.
+//! num-bigint adapter (MIT/Apache-2.0, pure Rust): the baseline —
+//! correct, no FFT, slow at large counts. Decimal conversion is
+//! overridden with divide-and-conquer (native conversion is O(n^2)).
 
 use super::BigIntBackend;
 use num_bigint::{BigInt as NBig, BigUint, Sign};

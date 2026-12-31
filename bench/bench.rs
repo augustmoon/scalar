@@ -1,18 +1,7 @@
-//! Repeatable benchmark harness (M0/M2 in the build spec).
-//!
-//! Runs the *same* Chudnovsky code on every compiled-in backend at
-//! each requested digit count, verifies that all backends (and the
-//! independent Python fixture, when present) agree digit-for-digit,
-//! and prints a Markdown table with per-phase timings.
-//!
-//! Usage:
-//!   cargo run --release --features rug,malachite --bin bench -- \
-//!       [--digits 1000,10000,100000,1000000] [--threads 1] [--repeat 3]
-//!
-//! A failing verification exits non-zero and blocks the table, per the
-//! spec's correctness rules. Results are recorded in bench/RESULTS.md.
-//! Argument errors (missing values, `--repeat 0`, `--threads 0`) are
-//! usage errors (exit 2), never panics.
+//! Benchmark harness: same Chudnovsky code on every compiled-in
+//! backend, digit-for-digit agreement checked (failure exits
+//! non-zero), Markdown table with per-phase timings printed.
+//! Results recorded in bench/RESULTS.md.
 
 use machin::cli::{compute, take_flag_value};
 use std::io::Write;

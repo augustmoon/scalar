@@ -1,49 +1,9 @@
-//! Chudnovsky series with binary splitting — the algorithm, written once
-//! against the [`crate::backend::BigIntBackend`] trait so every backend
-//! runs exactly the same code.
-//!
-//! The Chudnovsky brothers' series
-//!
-//! ```text
-//! 1/pi = 12 * sum_{k>=0} (-1)^k (6k)! (13591409 + 545140134 k)
-//!              / ((3k)! (k!)^3 640320^(3k+3/2))
-//! ```
-//!
-//! converges at about 14.18 decimal digits per term, faster than any
-//! comparably simple alternative. Summing it naively term-by-term with
-//! big rationals would pay for a huge common denominator per term;
-//! binary splitting avoids that: over a range `[l, r)` of term indices
-//! it returns integers `(P, Q, T)` such that the partial sum over the
-//! range is `T / Q` (up to the shared constant factors), where leaves
-//! for index `k` use
-//!
-//! ```text
-//! p(k) = (6k-5)(2k-1)(6k-1)
-//! q(k) = k^3 * 640320^3 / 24
-//! t(k) = (13591409 + 545140134k) * p(k) * (-1)^k
-//! ```
-//!
-//! and children combine as
-//!
-//! ```text
-//! P = P_left * P_right
-//! Q = Q_left * Q_right
-//! T = T_left * Q_right + P_left * T_right
-//! ```
-//!
-//! Combining is associative, so the range can be split into chunks
-//! that are evaluated in parallel and then reduced pairwise (see
-//! [`compute_pi_timed`]). Finally, at the target precision,
-//!
-//! ```text
-//! pi = 426880 * sqrt(10005) * Q / T
-//! ```
-//!
-//! with the square root and division taken at a scaled integer
-//! precision (`digits + GUARD_DIGITS` decimal digits), after which the
-//! guard digits are truncated. The term count is the ceiling of
-//! `(digits + guard) / 14.1816...` plus a small margin, so the first
-//! omitted term is below the guard precision.
+//! Chudnovsky series with binary splitting, written once against the
+//! [`crate::backend::BigIntBackend`] trait. Over a range `[l, r)` it
+//! returns `(P, Q, T)` with partial sum `T / Q` (leaf formulas and
+//! the combine rule are at [`Split`]); combining is associative, so
+//! chunks run in parallel. Finally `pi = 426880 * sqrt(10005) * Q / T`
+//! at `digits + GUARD_DIGITS` precision, then truncated.
 
 pub mod agm;
 

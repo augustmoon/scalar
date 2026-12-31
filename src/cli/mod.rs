@@ -1,28 +1,8 @@
-//! CLI: `machin <digits> [options]` and `machin verify <digits>
-//! --reference <file>`.
-//!
-//! Default output (unchanged from v1) is a single line
-//! `3.<digits> time_ms=<elapsed>` on stdout; `--timings` adds a
-//! phase breakdown on stderr and `--json` emits a machine-readable
-//! object instead. `--digits-only` prints just the digits (for
-//! piping into files), `--output FILE` writes them atomically,
-//! `--round` rounds to nearest instead of truncating, `--sha256`
-//! prints only the hash of the digit string, `--progress` reports
-//! chunk completion on stderr, and `--checkpoint-path` +
-//! `--resume` persist finished binary-splitting chunks so an
-//! interrupted long run continues where it stopped (SIGINT/SIGTERM
-//! then exit with code 3 and the resume hint). `--algorithm agm`
-//! selects the independent Gauss–Legendre cross-check.
-//! Default backend is the fastest compiled-in one in measurements
-//! (malachite, then rug, then num-bigint); default thread count is
-//! the physical core count where detectable (hyperthread siblings
-//! share the AVX2 units the FFT kernels saturate), else available
-//! parallelism. Every output goes through one locked-stdout write
-//! helper, so `machin 1000000 | head -c 100` exits quietly instead
-//! of panicking on a broken pipe.
-//!
-//! Exit codes: 0 ok · 1 verify mismatch / IO error · 2 usage or
-//! runtime error · 3 interrupted with checkpoint saved.
+//! CLI: `machin <digits> [options]`, `machin verify <digits>
+//! --reference <file>`. Default output is `3.<digits> time_ms=<n>`;
+//! see src/cli/README.md for flags and semantics. Exit codes:
+//! 0 ok · 1 verify mismatch / IO error · 2 usage or runtime
+//! error · 3 interrupted with checkpoint saved.
 
 use crate::chudnovsky::{compute_pi_timed_ex, CheckpointOptions, Timings};
 use std::io::Write;

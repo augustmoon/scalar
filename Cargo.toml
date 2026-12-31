@@ -7,23 +7,16 @@ license = "MIT"
 repository = "https://github.com/augustmoon/machin"
 rust-version = "1.73"
 default-run = "machin"
-# Note: optional `rug` (GMP) and `malachite` backends carry their own LGPL
-# terms; see README "Backends and licences" before shipping a static binary
-# or a WASM build that includes them. The default build uses only num-bigint
-# (MIT/Apache-2.0).
+# Optional rug/malachite backends are LGPL-3.0; see README before
+# redistributing linked builds. Default build uses only num-bigint.
 
 [features]
 default = ["num-bigint"]
-# Pure-Rust baseline backend (MIT/Apache-2.0). No FFT multiplication, so it
-# is slow at very large digit counts; always available in the default build
-# as a dependency-free fallback.
+# Baseline pure-Rust backend (MIT/Apache-2.0); no FFT, slow at large counts.
 num-bigint = ["dep:num-bigint", "dep:num-traits", "dep:num-integer"]
-# GMP-backed backend (LGPL-3.0). Needs a C toolchain and either system
-# GMP headers or `m4` (to build the bundled GMP source).
+# GMP backend (LGPL-3.0); needs a C toolchain and system GMP headers or m4+gcc.
 rug = ["dep:rug"]
-# Pure-Rust backend with fast multiplication (LGPL-3.0). Fastest backend
-# in every measurement in bench/RESULTS.md, and the WebAssembly
-# candidate: no C toolchain required.
+# Fast pure-Rust backend (LGPL-3.0); no C toolchain needed.
 malachite = ["dep:malachite-bigint", "dep:num-traits", "dep:num-integer"]
 
 [dependencies]
@@ -33,10 +26,7 @@ num-integer = { version = "0.1", optional = true }
 rug = { version = "1.30", optional = true }
 malachite-bigint = { version = "0.15", optional = true }
 
-# Work-stealing thread pool for parallel binary splitting / decimal
-# conversion on native targets. wasm32-unknown-unknown has no threads,
-# so the pool (and this dependency) is excluded there; that target
-# always runs the sequential paths.
+# Parallelism on native targets; wasm32 has no threads, so excluded there.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = "1"
 # SHA-256 for the CLI's `--sha256` / `verify` modes.
@@ -49,14 +39,12 @@ libc = "0.2"
 name = "machin"
 path = "src/main.rs"
 
-# The bench harness is a normal binary so it can be built with any subset
-# of backends: cargo run --release --features rug,malachite --bin bench
+# cargo run --release --features rug,malachite --bin bench
 [[bin]]
 name = "bench"
 path = "bench/bench.rs"
 
-# Fat LTO + single codegen unit measurably helps the pure-Rust backends.
-# (One optimization per commit per the build spec; recorded in bench/RESULTS.md.)
+# Fat LTO helps the pure-Rust backends (see bench/RESULTS.md).
 [profile.release]
 lto = true
 codegen-units = 1

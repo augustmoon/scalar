@@ -1,23 +1,8 @@
-//! Gauss–Legendre (AGM) computation of pi — an algorithmically
-//! independent cross-check for the Chudnovsky path.
-//!
-//! The fixture generator and the main algorithm share the same
-//! Chudnovsky formulas, so agreement between them validates the
-//! implementation but not the formulas. AGM iterates a completely
-//! different recurrence (arithmetic-geometric mean), so agreement
-//! between the two paths here is stronger evidence. AGM is slower
-//! (a full-size square root per iteration, ~log2(bits) iterations),
-//! so it is exposed for verification sizes, not as the fast path.
-//!
-//! Fixed-point representation: a value `v` is stored as the integer
-//! `v * 10^total` where `total = digits + GUARD_DIGITS`. With
-//! `a`/`b`/`t` in that representation:
-//!   a' = (a + b) / 2
-//!   b' = sqrt(a * b)            (scaled: isqrt(a_s * b_s))
-//!   t' = t - p * (a - a')^2     (the square term scaled by 1/10^total)
-//!   p  = 2p
-//! and once `a == b`, `pi = (a + b)^2 / (4t)` (in scaled integer
-//! terms: `(a_s + b_s)^2 / (4 * t_s)`).
+//! Gauss–Legendre (AGM) computation of pi: an independent
+//! cross-check for the Chudnovsky path (different recurrence, so
+//! agreement validates the formulas, not just the code). Values are
+//! fixed-point integers scaled by `10^(digits + GUARD_DIGITS)`;
+//! slower than Chudnovsky, for verification sizes only.
 
 use super::{decimal_string_parallel, Timings, GUARD_DIGITS};
 use crate::backend::{sqrt_fast, BigIntBackend};

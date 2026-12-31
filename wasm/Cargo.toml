@@ -10,8 +10,7 @@ rust-version = "1.73"
 crate-type = ["cdylib"]
 
 [dependencies]
-# Pure-Rust backend only: no GMP, no C build. malachite-bigint is
-# LGPL-3.0 (see the machin README before redistributing this build).
+# Pure-Rust backend only (LGPL-3.0; see README). No GMP.
 machin = { path = "..", default-features = false, features = ["malachite"] }
 
 [profile.release]

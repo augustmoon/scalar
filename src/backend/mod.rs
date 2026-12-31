@@ -1,21 +1,9 @@
-//! Big-integer backend abstraction.
-//!
-//! Binary splitting only needs a small set of big-integer operations:
-//! add, subtract, multiply, negate, integer square root, truncating
-//! division, `10^n`, and decimal conversion. This trait captures exactly
-//! those operations so backends can be swapped (and benchmarked against
-//! each other) without touching the algorithm in [`crate::chudnovsky`].
-//!
-//! Contracts every adapter must honour (all are covered by tests):
-//! * `div` truncates toward zero (like Rust's `/` on integers, GMP, and
-//!   num-bigint). Adapters whose primitive division floors must adjust.
-//!   `divmod` is the truncating pair `(a / b, a - (a / b) * b)` in one pass.
-//! * `sqrt` is the floor of the square root; the argument is non-negative.
-//! * `pow10(n)` is exact: `10^n`.
-//! * `to_decimal_string` returns the exact decimal representation with no
-//!   separators, `-` for negative values, `"0"` for zero. It may use a
-//!   divide-and-conquer conversion when the backend's native conversion
-//!   is quadratic (see the num-bigint adapter).
+//! Big-integer backend abstraction: add, sub, mul, neg, isqrt,
+//! truncating div/divmod, `10^n`, decimal conversion — exactly what
+//! binary splitting needs, so backends swap without touching
+//! [`crate::chudnovsky`]. Contracts: `div` truncates toward zero,
+//! `sqrt` is floor sqrt of a non-negative, `pow10` exact,
+//! `to_decimal_string` exact with `-` for negatives, no separators.
 
 #[cfg(feature = "malachite")]
 pub mod malachite_backend;

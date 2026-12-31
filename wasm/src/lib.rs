@@ -1,21 +1,8 @@
-//! WebAssembly entry points for the Machin demo page.
-//!
-//! Minimal hand-rolled ABI (no wasm-bindgen dependency, so the build
-//! is a single `cargo build --target wasm32-unknown-unknown`):
-//!
-//! * `machin_digits(decimals: u32) -> *mut u8` computes pi to
-//!   `decimals` digits after the decimal point and returns a pointer
-//!   to a leaked buffer laid out as
-//!   `[len: u32 little-endian][digit bytes][0]`, where the digit bytes
-//!   are `"3"` followed by `decimals` digits (no decimal point).
-//! * `machin_free(ptr)` releases that buffer.
-//!
-//! Computation is a single binary-splitting pass (the algorithm is
-//! all-or-nothing: no digit is final until the sqrt/divide at the
-//! end). The demo page therefore computes in a Web Worker and then
-//! streams the resulting digits into view progressively; the README
-//! says this plainly rather than implying per-digit streaming from
-//! the algorithm itself.
+//! WebAssembly entry points for the Machin demo page. Hand-rolled
+//! ABI, no wasm-bindgen: `machin_digits(decimals)` returns a leaked
+//! buffer `[len: u32 LE]["3" + digits][0]`; `machin_free(ptr)`
+//! releases it. One all-or-nothing pass — the page computes in a
+//! worker, then streams the digits into view.
 
 use machin::backend::malachite_backend::MalachiteBackend;
 use machin::chudnovsky::compute_pi_timed;
