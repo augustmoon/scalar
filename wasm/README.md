@@ -11,7 +11,7 @@ page says so plainly.
 ## Build & serve
 
 ```sh
-./wasm/build.sh        # -> wasm/dist/ (scalar_wasm.wasm + page files)
+./wasm/build.sh        # -> wasm/dist/ (machin_wasm.wasm + page files)
 python3 -m http.server --directory wasm/dist 8000
 node wasm/smoke.mjs    # headless check: 1k + 100k digits vs fixtures
 ```
@@ -23,7 +23,7 @@ AVX2 kernels are x86-only, so SIMD128 is the Wasm counterpart;
 both features are in every modern browser engine and Node ≥ 16.
 The worker validates the module before instantiating so an
 older engine gets an actionable error. `smoke.mjs` (Node, CI)
-instantiates `dist/scalar_wasm.wasm` directly, calls the FFI at
+instantiates `dist/machin_wasm.wasm` directly, calls the FFI at
 1k and 100k digits, and compares against the Python fixtures.
 
 ## Files
@@ -36,7 +36,7 @@ instantiates `dist/scalar_wasm.wasm` directly, calls the FFI at
 | `worker.js` | Loads/instantiates the module (caching successes, not failures), computes, posts digits + elapsed + run id back. A stale run id (cancelled run) is ignored by the page. |
 | `smoke.mjs` | Node verification against `../fixtures/` |
 | `build.sh` | Build + assemble `dist/` (honours `CARGO_TARGET_DIR`) |
-| `Cargo.toml` / `Cargo.lock` | Separate crate (own lockfile) depending on `scalar_pi` with default-features off + `malachite` only |
+| `Cargo.toml` / `Cargo.lock` | Separate crate (own lockfile) depending on `machin` with default-features off + `malachite` only |
 
 ## Platform notes
 

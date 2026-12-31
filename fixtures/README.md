@@ -4,7 +4,7 @@ Independent reference values for pi, generated **once** by
 `generate_reference.py` — a small, standalone Python implementation of
 Chudnovsky binary splitting using Python's built-in big integers. It
 shares no code with the Rust implementation, so digit-for-digit
-agreement between Scalar and these files is meaningful cross-validation
+agreement between Machin and these files is meaningful cross-validation
 (the same role mpmath/GMP/y-cruncher reference output plays).
 
 | file | digits after the point | SHA-256 of the digit string |

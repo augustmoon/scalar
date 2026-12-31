@@ -1,12 +1,12 @@
 [package]
-name = "scalar_pi"
+name = "machin"
 version = "0.2.0"
 edition = "2021"
 description = "Fast, correct pi digits: Chudnovsky + binary splitting on a swappable bigint backend"
 license = "MIT"
-repository = "https://github.com/augustmoon/scalar"
+repository = "https://github.com/augustmoon/machin"
 rust-version = "1.73"
-default-run = "scalar"
+default-run = "machin"
 # Note: optional `rug` (GMP) and `malachite` backends carry their own LGPL
 # terms; see README "Backends and licences" before shipping a static binary
 # or a WASM build that includes them. The default build uses only num-bigint
@@ -46,7 +46,7 @@ sha2 = "0.10"
 libc = "0.2"
 
 [[bin]]
-name = "scalar"
+name = "machin"
 path = "src/main.rs"
 
 # The bench harness is a normal binary so it can be built with any subset

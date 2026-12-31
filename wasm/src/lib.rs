@@ -1,14 +1,14 @@
-//! WebAssembly entry points for the Scalar demo page.
+//! WebAssembly entry points for the Machin demo page.
 //!
 //! Minimal hand-rolled ABI (no wasm-bindgen dependency, so the build
 //! is a single `cargo build --target wasm32-unknown-unknown`):
 //!
-//! * `scalar_pi_digits(decimals: u32) -> *mut u8` computes pi to
+//! * `machin_digits(decimals: u32) -> *mut u8` computes pi to
 //!   `decimals` digits after the decimal point and returns a pointer
 //!   to a leaked buffer laid out as
 //!   `[len: u32 little-endian][digit bytes][0]`, where the digit bytes
 //!   are `"3"` followed by `decimals` digits (no decimal point).
-//! * `scalar_pi_free(ptr)` releases that buffer.
+//! * `machin_free(ptr)` releases that buffer.
 //!
 //! Computation is a single binary-splitting pass (the algorithm is
 //! all-or-nothing: no digit is final until the sqrt/divide at the
@@ -17,12 +17,12 @@
 //! says this plainly rather than implying per-digit streaming from
 //! the algorithm itself.
 
-use scalar_pi::backend::malachite_backend::MalachiteBackend;
-use scalar_pi::chudnovsky::compute_pi_timed;
+use machin::backend::malachite_backend::MalachiteBackend;
+use machin::chudnovsky::compute_pi_timed;
 
 /// Compute pi digits. See the module docs for the buffer layout.
 #[no_mangle]
-pub extern "C" fn scalar_pi_digits(decimals: u32) -> *mut u8 {
+pub extern "C" fn machin_digits(decimals: u32) -> *mut u8 {
     let (digits, _timings) = compute_pi_timed::<MalachiteBackend>(decimals as usize, 1);
     let bytes = digits.into_bytes();
     let mut buffer = Vec::with_capacity(4 + bytes.len() + 1);
@@ -32,9 +32,9 @@ pub extern "C" fn scalar_pi_digits(decimals: u32) -> *mut u8 {
     Box::leak(buffer.into_boxed_slice()).as_mut_ptr()
 }
 
-/// Release a buffer returned by [`scalar_pi_digits`].
+/// Release a buffer returned by [`machin_digits`].
 #[no_mangle]
-pub unsafe extern "C" fn scalar_pi_free(ptr: *mut u8) {
+pub unsafe extern "C" fn machin_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }

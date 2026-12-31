@@ -1,4 +1,4 @@
-# scalar
+# machin
 
 Pi to millions of digits, fast. Chudnovsky with binary splitting
 on a swappable bigint backend. The algorithm, the abstraction,
@@ -55,6 +55,6 @@ Agents: read [AGENTS.md](AGENTS.md) first.
 
 ## License
 
-Scalar's own code is MIT (`LICENSE`). The `rug` and `malachite`
+Machin's own code is MIT (`LICENSE`). The `rug` and `malachite`
 backends link LGPL-3.0 libraries — check terms before
 redistributing a linked build.

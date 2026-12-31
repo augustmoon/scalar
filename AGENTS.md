@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Scalar computes pi to millions of digits (Chudnovsky + binary
+Machin computes pi to millions of digits (Chudnovsky + binary
 splitting) on a swappable bigint backend. Documentation lives
 next to the code: every code folder has a README — start there
 before editing that folder (`src/backend/README.md`,
@@ -14,7 +14,7 @@ is a deliberately minimal map.
 - `src/lib.rs` / `src/main.rs` — crate root + binary entry point
 - `src/backend/` — `BigIntBackend` trait + num-bigint / rug / malachite adapters
 - `src/chudnovsky/` — algorithm (binary splitting, parallelism, checkpointing; `agm.rs` cross-check)
-- `src/cli/` — `scalar` binary: parsing, modes, exit codes
+- `src/cli/` — `machin` binary: parsing, modes, exit codes
 - `bench/` — harness (`bench.rs`, `run.sh`) + dated log `RESULTS.md`
 - `fixtures/` — independent Python reference digits (never hand-edit `pi_*.txt`)
 - `tests/` — end-to-end tests of the built binaries

@@ -633,7 +633,7 @@ where
         l = r;
     }
     let header = format!(
-        "scalar-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
+        "machin-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
         B::name()
     );
     // Load any resumable state.
@@ -1095,7 +1095,7 @@ mod tests {
         use crate::backend::num_bigint_backend::NumBigIntBackend as B;
         use std::io::Write;
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("scalar-ckpt-test-{}.txt", std::process::id()));
+        let path = dir.join(format!("machin-ckpt-test-{}.txt", std::process::id()));
         let digits = 10000usize;
         let terms = term_count(digits);
         let chunks = 8u64;
@@ -1114,7 +1114,7 @@ mod tests {
             let mut f = std::fs::File::create(&path).unwrap();
             writeln!(
                 f,
-                "scalar-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
+                "machin-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
                 B::name()
             )
             .unwrap();
@@ -1136,7 +1136,7 @@ mod tests {
         use crate::backend::num_bigint_backend::NumBigIntBackend as B;
         use std::io::Write;
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("scalar-ckpt-corrupt-{}.txt", std::process::id()));
+        let path = dir.join(format!("machin-ckpt-corrupt-{}.txt", std::process::id()));
         let digits = 10000usize;
         let terms = term_count(digits);
         let chunk_terms = terms.div_ceil(8);
@@ -1144,7 +1144,7 @@ mod tests {
             let mut f = std::fs::File::create(&path).unwrap();
             writeln!(
                 f,
-                "scalar-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
+                "machin-ckpt-v1 terms={terms} chunk_terms={chunk_terms} backend={}",
                 B::name()
             )
             .unwrap();

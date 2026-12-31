@@ -25,7 +25,7 @@ RUSTFLAGS="-C target-feature=+simd128,+bulk-memory" \
 
 mkdir -p "$here/dist"
 target_dir="${CARGO_TARGET_DIR:-$here/target}"
-cp "$target_dir/wasm32-unknown-unknown/release/scalar_wasm.wasm" "$here/dist/scalar_wasm.wasm"
+cp "$target_dir/wasm32-unknown-unknown/release/machin_wasm.wasm" "$here/dist/machin_wasm.wasm"
 cp "$here/index.html" "$here/main.js" "$here/worker.js" "$here/dist/"
 
 echo "Built wasm/dist/. Serve it with:"

@@ -1,6 +1,6 @@
 # /src/
 
-The `scalar_pi` library + `scalar` binary. Two entry files and
+The `machin` library + `machin` binary. Two entry files and
 three modules; each module folder has its own README with the
 details — this file is the map.
 
@@ -62,7 +62,7 @@ A failing correctness test blocks optimization work (see
 - [~] **M5** Product layer — in progress: `--output` (atomic),
   `--digits-only`, `--round`, `--sha256`, `verify`, `--progress`,
   checkpoint/resume, AGM cross-check shipped 2026-12-26.
-- [ ] Optional Scalar Core track (from-scratch bigint) — built
+- [ ] Optional Machin Core track (from-scratch bigint) — built
   pre-rewrite as the C++ v1 core (archived at `9223b30`, deleted by
   `2a9497c`); reviving it in Rust needs FFT multiplication to
   compete with malachite/GMP. Decision pending.

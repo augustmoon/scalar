@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diff Scalar's 1M digits against EXTERNAL second sources.
+"""Diff Machin's 1M digits against EXTERNAL second sources.
 
 This is the check that the full 1,000,000 digits (not just the first
 1,000) are right, against sources that owe nothing to this repo:

@@ -1,4 +1,4 @@
-//! Scalar — pi to millions of decimal digits, fast and provably
+//! Machin — pi to millions of decimal digits, fast and provably
 //! correct.
 //!
 //! Chudnovsky + binary splitting written once against the
@@ -12,11 +12,11 @@
 //!   tree, checkpointed chunked schedule, AGM cross-check).
 //! * [`backend`] — the swappable bigint abstraction.
 //! * [`cli`] — argument parsing, modes (`--output`, `--round`,
-//!   `--sha256`, `verify`, …), and the `scalar` binary entry point.
+//!   `--sha256`, `verify`, …), and the `machin` binary entry point.
 
 #[cfg(not(any(feature = "num-bigint", feature = "rug", feature = "malachite")))]
 compile_error!(
-    "scalar_pi needs at least one bigint backend: enable one of \
+    "machin needs at least one bigint backend: enable one of \
      the `num-bigint` (default), `rug`, or `malachite` features"
 );
 

@@ -14,7 +14,7 @@
 //! Argument errors (missing values, `--repeat 0`, `--threads 0`) are
 //! usage errors (exit 2), never panics.
 
-use scalar_pi::cli::{compute, take_flag_value};
+use machin::cli::{compute, take_flag_value};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,7 @@ fn usage_error(msg: &str) -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut sizes: Vec<usize> = vec![1000, 10000, 100000, 1000000];
-    let mut backends: Vec<String> = scalar_pi::backend::available_backends()
+    let mut backends: Vec<String> = machin::backend::available_backends()
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -135,7 +135,7 @@ fn main() {
         }
         i += 1;
     }
-    let threads = scalar_pi::chudnovsky::clamp_threads(threads);
+    let threads = machin::chudnovsky::clamp_threads(threads);
 
     out_line(&mut out, "| digits | backend | threads | median total (ms) | binary splitting (ms) | sqrt+divide (ms) | decimal conversion (ms) | verified |");
     out_line(&mut out, "|---:|---|---:|---:|---:|---:|---:|:---:|");

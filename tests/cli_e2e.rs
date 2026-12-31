@@ -1,4 +1,4 @@
-//! End-to-end tests for the built `scalar` / `bench` binaries:
+//! End-to-end tests for the built `machin` / `bench` binaries:
 //! output modes, `--round`, `--sha256`, `verify`, broken-pipe
 //! behaviour, thread clamping, and the bench parser regressions
 //! (missing flag values / `--repeat 0` used to panic).
@@ -6,8 +6,8 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
 
-fn scalar() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_scalar"))
+fn machin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_machin"))
 }
 
 fn bench_bin() -> Command {
@@ -30,19 +30,19 @@ fn formatted(digits: usize) -> String {
 }
 
 fn temp(name: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("scalar-e2e-{}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("machin-e2e-{}-{name}", std::process::id()))
 }
 
 #[test]
 fn digits_only_and_default_suffix() {
-    let out = scalar().args(["1000", "--digits-only"]).output().unwrap();
+    let out = machin().args(["1000", "--digits-only"]).output().unwrap();
     assert!(out.status.success(), "{:?}", out.status);
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         formatted(1000) + "\n"
     );
 
-    let out = scalar().args(["100"]).output().unwrap();
+    let out = machin().args(["100"]).output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.starts_with("3.1415926535"), "{text}");
     assert!(
@@ -53,13 +53,13 @@ fn digits_only_and_default_suffix() {
 
 #[test]
 fn round_output_and_sha256() {
-    let out = scalar()
+    let out = machin()
         .args(["10", "--round", "--digits-only"])
         .output()
         .unwrap();
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "3.1415926536\n");
 
-    let out = scalar().args(["1000", "--sha256"]).output().unwrap();
+    let out = machin().args(["1000", "--sha256"]).output().unwrap();
     let got = String::from_utf8(out.stdout).unwrap();
     let checksums = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -79,7 +79,7 @@ fn round_output_and_sha256() {
 #[test]
 fn output_file_is_digits_only_and_atomic() {
     let path = temp("out.txt");
-    let out = scalar()
+    let out = machin()
         .args(["1000", "--output"])
         .arg(&path)
         .output()
@@ -95,7 +95,7 @@ fn output_file_is_digits_only_and_atomic() {
 #[test]
 fn verify_ok_and_mismatch() {
     let reference = format!("{}/fixtures/pi_1000.txt", env!("CARGO_MANIFEST_DIR"));
-    let out = scalar()
+    let out = machin()
         .args(["verify", "1000", "--reference"])
         .arg(&reference)
         .output()
@@ -109,7 +109,7 @@ fn verify_ok_and_mismatch() {
 
     let bad = temp("bad_reference.txt");
     std::fs::write(&bad, "31415999999999999999\n").unwrap();
-    let out = scalar()
+    let out = machin()
         .args(["verify", "20", "--reference"])
         .arg(&bad)
         .output()
@@ -121,7 +121,7 @@ fn verify_ok_and_mismatch() {
 
 #[test]
 fn agm_algorithm_matches_fixture() {
-    let out = scalar()
+    let out = machin()
         .args(["1000", "--algorithm", "agm", "--digits-only"])
         .output()
         .unwrap();
@@ -138,7 +138,7 @@ fn agm_algorithm_matches_fixture() {
 
 #[test]
 fn huge_threads_are_clamped() {
-    let out = scalar()
+    let out = machin()
         .args(["100000", "--threads", "9999", "--json"])
         .output()
         .unwrap();
@@ -154,7 +154,7 @@ fn huge_threads_are_clamped() {
 #[test]
 fn checkpoint_run_completes_and_cleans_up() {
     let path = temp("run.ckpt");
-    let out = scalar()
+    let out = machin()
         .args(["10000", "--checkpoint-path"])
         .arg(&path)
         .args(["--chunks", "8", "--digits-only"])
@@ -174,7 +174,7 @@ fn checkpoint_run_completes_and_cleans_up() {
 
 #[test]
 fn broken_pipe_exits_zero_not_panic() {
-    let mut child = scalar()
+    let mut child = machin()
         .args(["200000", "--digits-only", "--threads", "1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

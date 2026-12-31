@@ -1,20 +1,20 @@
-# `src/cli/` — the `scalar` binary
+# `src/cli/` — the `machin` binary
 
 Hand-rolled argument parsing (no clap — deliberately, to keep the
 dependency surface at the backends + rayon/sha2/libc) in a pure,
 unit-tested `parse_args`, with `main_from_args` as the thin shell
 that executes it. All stdout output goes through one locked-write
-helper: a broken pipe (`scalar 1M | head -c 100`) exits 0 quietly
+helper: a broken pipe (`machin 1M | head -c 100`) exits 0 quietly
 instead of panicking.
 
 ## Usage
 
 ```sh
-scalar <digits> [--backend rug|malachite|num-bigint] [--threads N] [--timings] [--json]
+machin <digits> [--backend rug|malachite|num-bigint] [--threads N] [--timings] [--json]
                [--digits-only] [--output FILE] [--round] [--sha256]
                [--progress] [--checkpoint-path FILE] [--resume] [--chunks N]
                [--algorithm chudnovsky|agm]
-scalar verify <digits> --reference <file>
+machin verify <digits> --reference <file>
 ```
 
 `<digits>` is the number of digits *after* the decimal point.
@@ -35,7 +35,7 @@ requests clamped to available parallelism.
 | `--sha256` | Only the SHA-256 hex of the digit string (no decimal point) — comparable to `fixtures/checksums.sha256` |
 | `--progress` | Chunk-completion percentage on stderr (forces the chunked schedule; see ../chudnovsky/README.md) |
 | `--checkpoint-path FILE` | Persist each finished chunk; SIGINT/SIGTERM then exit 3 with the checkpoint intact |
-| `--resume` | Continue from the checkpoint file (default path: `<output>.ckpt`, else `./scalar-checkpoint.ckpt`) |
+| `--resume` | Continue from the checkpoint file (default path: `<output>.ckpt`, else `./machin-checkpoint.ckpt`) |
 | `--chunks N` | Chunk count for checkpointing/progress (default 64) |
 | `--algorithm agm` | Gauss–Legendre cross-check instead of Chudnovsky (single-threaded; no checkpointing) — see ../chudnovsky/agm.rs |
 
@@ -44,7 +44,7 @@ checkpoint filename derives from `--output` when present.
 
 ## `verify` mode
 
-`scalar verify <digits> --reference FILE [--backend …] [--threads …]`
+`machin verify <digits> --reference FILE [--backend …] [--threads …]`
 computes `digits` digits (truncated) and compares against the
 reference file (fixture format: digit string, optional decimal
 point/whitespace). Without `--reference` it defaults to

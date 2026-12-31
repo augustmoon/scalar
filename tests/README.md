@@ -1,5 +1,5 @@
 # /tests/
-`cli_e2e.rs` drives the compiled `scalar` and `bench` binaries
+`cli_e2e.rs` drives the compiled `machin` and `bench` binaries
 (via Cargo's `CARGO_BIN_EXE_*` env vars) the way a user would:
 stdout formats, files, exit codes, and failure behaviour. Unit
 tests live next to the code they test (`#[cfg(test)]` modules in

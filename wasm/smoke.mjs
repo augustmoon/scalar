@@ -1,5 +1,5 @@
 // Node smoke test for the built WASM demo module: instantiate
-// wasm/dist/scalar_wasm.wasm (built by ./wasm/build.sh), compute
+// wasm/dist/machin_wasm.wasm (built by ./wasm/build.sh), compute
 // pi at 1k and 100k digits through the hand-rolled FFI, and compare
 // digit-for-digit against the independent Python fixtures.
 // Usage: node wasm/smoke.mjs   (exit 1 on any mismatch)
@@ -16,21 +16,21 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 
-const bytes = readFileSync(join(here, "dist", "scalar_wasm.wasm"));
+const bytes = readFileSync(join(here, "dist", "machin_wasm.wasm"));
 if (!WebAssembly.validate(bytes)) {
-  console.error("FAIL: scalar_wasm.wasm fails validation (SIMD128/bulk-memory required)");
+  console.error("FAIL: machin_wasm.wasm fails validation (SIMD128/bulk-memory required)");
   process.exit(1);
 }
 const { instance } = await WebAssembly.instantiate(bytes, {});
-const { scalar_pi_digits, scalar_pi_free, memory } = instance.exports;
+const { machin_digits, machin_free, memory } = instance.exports;
 
 function piDigits(decimals) {
-  const ptr = scalar_pi_digits(decimals);
-  if (!ptr) throw new Error("scalar_pi_digits returned null");
+  const ptr = machin_digits(decimals);
+  if (!ptr) throw new Error("machin_digits returned null");
   const view = new DataView(memory.buffer);
   const len = view.getUint32(ptr, true);
   const text = new TextDecoder().decode(new Uint8Array(memory.buffer, ptr + 4, len));
-  scalar_pi_free(ptr);
+  machin_free(ptr);
   return text;
 }
 

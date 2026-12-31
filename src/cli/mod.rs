@@ -1,4 +1,4 @@
-//! CLI: `scalar <digits> [options]` and `scalar verify <digits>
+//! CLI: `machin <digits> [options]` and `machin verify <digits>
 //! --reference <file>`.
 //!
 //! Default output (unchanged from v1) is a single line
@@ -18,7 +18,7 @@
 //! the physical core count where detectable (hyperthread siblings
 //! share the AVX2 units the FFT kernels saturate), else available
 //! parallelism. Every output goes through one locked-stdout write
-//! helper, so `scalar 1000000 | head -c 100` exits quietly instead
+//! helper, so `machin 1000000 | head -c 100` exits quietly instead
 //! of panicking on a broken pipe.
 //!
 //! Exit codes: 0 ok · 1 verify mismatch / IO error · 2 usage or
@@ -250,7 +250,7 @@ fn print_stdout_or_exit(text: &str) {
             std::process::exit(0);
         }
         Err(e) => {
-            eprintln!("scalar: writing stdout: {e}");
+            eprintln!("machin: writing stdout: {e}");
             std::process::exit(1);
         }
     }
@@ -283,7 +283,7 @@ fn default_checkpoint_path(output: Option<&std::path::Path>) -> PathBuf {
             os.push(".ckpt");
             PathBuf::from(os)
         }
-        None => PathBuf::from("./scalar-checkpoint.ckpt"),
+        None => PathBuf::from("./machin-checkpoint.ckpt"),
     }
 }
 
@@ -518,7 +518,7 @@ pub fn main_from_args() {
     let program = args
         .first()
         .cloned()
-        .unwrap_or_else(|| "scalar".to_string());
+        .unwrap_or_else(|| "machin".to_string());
     let parsed = match parse_args(&args) {
         Ok(p) => p,
         Err(e) => {
@@ -643,7 +643,7 @@ pub fn main_from_args() {
     let formatted = format_pi(&s, digits);
     if let Some(path) = &parsed.output {
         if let Err(e) = write_file_atomic(path, &format!("{formatted}\n")) {
-            eprintln!("scalar: {e}");
+            eprintln!("machin: {e}");
             std::process::exit(1);
         }
         return;
@@ -667,7 +667,7 @@ fn run_verify(parsed: &ParsedArgs, digits: usize, s: &str, backend_name: &str) -
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("scalar: cannot read reference {}: {e}", path.display());
+            eprintln!("machin: cannot read reference {}: {e}", path.display());
             std::process::exit(2);
         }
     };
@@ -743,7 +743,7 @@ mod tests {
     #[test]
     fn parse_basic_and_equals_forms() {
         let p = parse_args(&argv(&[
-            "scalar",
+            "machin",
             "1000",
             "--backend=rug",
             "--threads=4",
@@ -754,23 +754,23 @@ mod tests {
         assert_eq!(p.backend.as_deref(), Some("rug"));
         assert_eq!(p.threads, Some(4));
         assert!(p.json);
-        let p = parse_args(&argv(&["scalar", "100", "--backend", "malachite"])).unwrap();
+        let p = parse_args(&argv(&["machin", "100", "--backend", "malachite"])).unwrap();
         assert_eq!(p.backend.as_deref(), Some("malachite"));
     }
 
     #[test]
     fn parse_rejects_bad_input_without_panicking() {
         for bad in [
-            argv(&["scalar"]),
-            argv(&["scalar", "100", "--threads"]),
-            argv(&["scalar", "100", "--threads", "0"]),
-            argv(&["scalar", "100", "--threads", "x"]),
-            argv(&["scalar", "100", "--nope"]),
-            argv(&["scalar", "100", "200"]),
-            argv(&["scalar", "abc"]),
-            argv(&["scalar", "100", "--json", "--output", "f"]),
-            argv(&["scalar", "100", "--backend"]),
-            argv(&["scalar", "--backend"]),
+            argv(&["machin"]),
+            argv(&["machin", "100", "--threads"]),
+            argv(&["machin", "100", "--threads", "0"]),
+            argv(&["machin", "100", "--threads", "x"]),
+            argv(&["machin", "100", "--nope"]),
+            argv(&["machin", "100", "200"]),
+            argv(&["machin", "abc"]),
+            argv(&["machin", "100", "--json", "--output", "f"]),
+            argv(&["machin", "100", "--backend"]),
+            argv(&["machin", "--backend"]),
         ] {
             assert!(parse_args(&bad).is_err(), "{bad:?}");
         }
@@ -779,7 +779,7 @@ mod tests {
     #[test]
     fn parse_verify_and_output_modes() {
         let p = parse_args(&argv(&[
-            "scalar",
+            "machin",
             "verify",
             "10000",
             "--reference",
@@ -788,8 +788,8 @@ mod tests {
         .unwrap();
         assert_eq!(p.mode, Mode::Verify);
         assert_eq!(p.digits, Some(10000));
-        assert!(parse_args(&argv(&["scalar", "verify", "100", "--json"])).is_err());
-        let p = parse_args(&argv(&["scalar", "100", "--output=pi.txt", "--round"])).unwrap();
+        assert!(parse_args(&argv(&["machin", "verify", "100", "--json"])).is_err());
+        let p = parse_args(&argv(&["machin", "100", "--output=pi.txt", "--round"])).unwrap();
         assert_eq!(p.output, Some(PathBuf::from("pi.txt")));
         assert!(p.round);
     }
@@ -809,7 +809,7 @@ mod tests {
 
     #[test]
     fn take_flag_value_forms() {
-        let args = argv(&["scalar", "--threads=8", "--threads", "4"]);
+        let args = argv(&["machin", "--threads=8", "--threads", "4"]);
         let mut i = 0;
         assert_eq!(
             take_flag_value(&args, &mut i, &args[1], "--threads").unwrap(),
